@@ -1,0 +1,47 @@
+{
+  "interval": "30s",
+  "command_timeout": "20s",
+  "alert_cooldown": "10m",
+  "log_file": "/var/log/autoops-sentinel/alerts.jsonl",
+  "webhook_url": "",
+  "disk_checks": [
+    {
+      "name": "root-disk",
+      "path": "/",
+      "max_used_percent": 90,
+      "remediation": [
+        "journalctl --vacuum-time=7d",
+        "apt-get clean"
+      ],
+      "alert_on_remediate": false
+    }
+  ],
+  "memory_checks": [
+    {
+      "name": "memory-available",
+      "min_available_mb": 256,
+      "remediation": [
+        "sync; echo 3 > /proc/sys/vm/drop_caches"
+      ],
+      "alert_on_remediate": true
+    }
+  ],
+  "load_checks": [
+    {
+      "name": "load-average",
+      "max_load_1": 8,
+      "remediation": [],
+      "alert_on_remediate": false
+    }
+  ],
+  "systemd_checks": [
+    {
+      "name": "nginx-service",
+      "service": "nginx.service",
+      "remediation": [
+        "systemctl restart nginx.service"
+      ],
+      "alert_on_remediate": false
+    }
+  ]
+}

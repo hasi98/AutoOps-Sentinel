@@ -1,0 +1,15 @@
+[Unit]
+Description=AutoOps Sentinel self-healing monitoring agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/autoops-sentinel -config /etc/autoops-sentinel/config.json
+Restart=always
+RestartSec=5
+User=root
+NoNewPrivileges=false
+
+[Install]
+WantedBy=multi-user.target
