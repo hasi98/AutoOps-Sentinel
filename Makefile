@@ -1,12 +1,13 @@
-BINARY := autoops-sentinel
-
-.PHONY: build test fmt
+.PHONY: build test fmt lint
 
 build:
-	go build -o $(BINARY) ./cmd/sentinel
+	cargo build --release --locked
 
 test:
-	go test ./...
+	cargo test --locked
 
 fmt:
-	gofmt -w ./cmd ./internal
+	cargo fmt
+
+lint:
+	cargo clippy --all-targets --locked -- -D warnings
