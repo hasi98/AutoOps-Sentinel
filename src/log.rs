@@ -13,7 +13,8 @@ pub fn write(level: &str, msg: &str, fields: &[(&str, &dyn std::fmt::Display)]) 
 }
 
 fn quote(s: &str) -> String {
-    let plain = |c: char| !(c.is_whitespace() || c.is_control() || matches!(c, '"' | '=' | '\u{fffd}'));
+    let plain =
+        |c: char| !(c.is_whitespace() || c.is_control() || matches!(c, '"' | '=' | '\u{fffd}'));
     if !s.is_empty() && s.chars().all(plain) {
         return s.to_owned();
     }

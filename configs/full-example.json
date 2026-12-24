@@ -1,0 +1,46 @@
+{
+  "interval": "30s",
+  "command_timeout": "60s",
+  "alert_cooldown": "10m",
+  "log_file": "/var/log/autoops-sentinel/alerts.jsonl",
+  "web": { "enabled": true, "listen": "127.0.0.1:8080" },
+  "ai": { "enabled": false, "auto": false },
+  "channels": {
+    "slack": { "url": "https://hooks.slack.com/services/CHANGE/ME" },
+    "discord": { "url": "https://discord.com/api/webhooks/CHANGE/ME" },
+    "telegram": { "bot_token": "CHANGE-ME", "chat_id": "CHANGE-ME" },
+    "email": {
+      "smtp_host": "smtp.example.com", "smtp_port": 587,
+      "username": "alerts@example.com", "password": "CHANGE-ME",
+      "from": "alerts@example.com", "to": ["you@example.com"]
+    }
+  },
+  "maintenance": [
+    { "name": "Sunday updates", "days": ["sun"], "start": "02:00", "end": "04:00" }
+  ],
+  "disk_checks": [
+    {
+      "name": "root-disk", "path": "/", "max_used_percent": 90, "severity": "warning", "fail_threshold": 2,
+      "remediation": [{ "action": "disk_cleanup", "journal_days": 7 }, { "action": "rotate_logs" }]
+    }
+  ],
+  "memory_checks": [{ "name": "memory-available", "min_available_mb": 128, "fail_threshold": 3 }],
+  "load_checks": [{ "name": "load-average", "max_load_1": 8, "fail_threshold": 5, "severity": "warning" }],
+  "systemd_checks": [
+    {
+      "name": "nginx-service", "service": "nginx.service", "max_attempts": 3, "backoff": "30s",
+      "remediation": [{ "action": "restart_service", "service": "nginx.service" }],
+      "escalation": [{ "steps": ["systemctl reboot"], "attempts": 1, "approval": true }]
+    }
+  ],
+  "http_checks": [{ "name": "website", "url": "https://example.com/", "contains": "Example", "fail_threshold": 2 }],
+  "tcp_checks": [{ "name": "ssh-port", "host": "127.0.0.1", "port": 22 }],
+  "tls_checks": [{ "name": "website-certificate", "host": "example.com", "min_days_left": 14, "severity": "warning" }],
+  "process_checks": [{ "name": "cron-process", "process": "cron" }],
+  "container_checks": [
+    { "name": "app-container", "container": "app", "remediation": [{ "action": "restart_container", "container": "app" }] }
+  ],
+  "smart_checks": [{ "name": "disk-health", "device": "/dev/sda" }],
+  "heartbeat_checks": [{ "name": "nightly-backup", "token": "change-me-to-a-long-random-value", "period": "24h", "grace": "1h" }],
+  "command_checks": [{ "name": "reboot-needed", "command": "test ! -e /var/run/reboot-required", "severity": "info" }]
+}

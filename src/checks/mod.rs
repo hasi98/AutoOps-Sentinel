@@ -1,9 +1,50 @@
 //! One function per check kind. Checks never fail: a problem is an unhealthy outcome.
+mod jobs;
+mod network;
+mod services;
+mod system;
+
 use crate::{config::Kind, model::Outcome, store::Store};
 use std::time::Duration;
 
 /// `timeout` bounds checks that run a program; network checks use their own setting.
 pub async fn run(name: &str, kind: &Kind, store: &Store, timeout: Duration) -> Outcome {
-    let _ = (name, kind, store, timeout);
-    todo!()
+    match kind {
+        Kind::Disk(c) => system::disk(name, c, timeout).await,
+        Kind::Memory(c) => system::memory(c),
+        Kind::Load(c) => system::load(c),
+        Kind::Process(c) => system::process(name, c, timeout).await,
+        Kind::Smart(c) => system::smart(c, timeout).await,
+        Kind::Systemd(c) => services::systemd(c, timeout).await,
+        Kind::Container(c) => services::container(c, timeout).await,
+        Kind::Http(c) => network::http(c).await,
+        Kind::Tcp(c) => network::tcp(c).await,
+        Kind::Tls(c) => network::tls(c).await,
+        Kind::Heartbeat(c) => jobs::heartbeat(name, c, store),
+        Kind::Command(c) => jobs::command(c, timeout).await,
+    }
+}
+
+fn outcome(healthy: bool, detail: String, metric: Option<f64>) -> Outcome {
+    Outcome {
+        healthy,
+        detail,
+        metric,
+    }
+}
+
+fn unhealthy(detail: impl Into<String>) -> Outcome {
+    outcome(false, detail.into(), None)
+}
+
+/// First line of the trimmed text, at most 500 characters.
+fn first_line(text: &str) -> String {
+    text.trim()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .chars()
+        .take(500)
+        .collect()
 }

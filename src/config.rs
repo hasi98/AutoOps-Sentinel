@@ -3,7 +3,10 @@ use crate::{duration::GoDuration, model::Severity};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::{collections::HashSet, path::{Path, PathBuf}};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -123,7 +126,10 @@ impl Common {
             attempts: self.max_attempts,
             approval: self.approval,
         });
-        first.into_iter().chain(self.escalation.iter().cloned()).collect()
+        first
+            .into_iter()
+            .chain(self.escalation.iter().cloned())
+            .collect()
     }
 }
 
@@ -152,8 +158,12 @@ pub enum Builtin {
         #[serde(default = "seven")]
         journal_days: u32,
     },
-    RestartService { service: String },
-    RestartContainer { container: String },
+    RestartService {
+        service: String,
+    },
+    RestartContainer {
+        container: String,
+    },
     /// Force logrotate; with no config path, the system one.
     RotateLogs {
         #[serde(default = "logrotate_conf")]
@@ -161,21 +171,42 @@ pub enum Builtin {
     },
 }
 
-fn one() -> u32 { 1 }
-fn seven() -> u32 { 7 }
-fn logrotate_conf() -> String { "/etc/logrotate.conf".into() }
-fn ten_seconds() -> GoDuration { GoDuration::secs(10) }
-fn fourteen() -> i64 { 14 }
-fn https_port() -> u16 { 443 }
+fn one() -> u32 {
+    1
+}
+fn seven() -> u32 {
+    7
+}
+fn logrotate_conf() -> String {
+    "/etc/logrotate.conf".into()
+}
+fn ten_seconds() -> GoDuration {
+    GoDuration::secs(10)
+}
+fn fourteen() -> i64 {
+    14
+}
+fn https_port() -> u16 {
+    443
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Disk { pub path: String, pub max_used_percent: f64 }
+pub struct Disk {
+    pub path: String,
+    pub max_used_percent: f64,
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Memory { pub min_available_mb: u64 }
+pub struct Memory {
+    pub min_available_mb: u64,
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Load { pub max_load_1: f64 }
+pub struct Load {
+    pub max_load_1: f64,
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Systemd { pub service: String }
+pub struct Systemd {
+    pub service: String,
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Http {
     pub url: String,
@@ -215,9 +246,13 @@ pub struct Process {
     pub min_count: u32,
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Container { pub container: String }
+pub struct Container {
+    pub container: String,
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Smart { pub device: String }
+pub struct Smart {
+    pub device: String,
+}
 /// A job that must call `/ping/<token>` at least every `period` + `grace`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Heartbeat {
@@ -229,7 +264,9 @@ pub struct Heartbeat {
 }
 /// Healthy when the command exits 0. A number on the first output line becomes the metric.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Command { pub command: String }
+pub struct Command {
+    pub command: String,
+}
 
 #[derive(Debug, Clone)]
 pub enum Kind {
@@ -267,18 +304,54 @@ impl Kind {
 
     fn problem(&self) -> Option<&'static str> {
         let (ok, message) = match self {
-            Kind::Disk(c) => (!c.path.is_empty() && c.max_used_percent > 0.0, "disk checks require name, path, and max_used_percent"),
-            Kind::Memory(c) => (c.min_available_mb > 0, "memory checks require name and min_available_mb"),
-            Kind::Load(c) => (c.max_load_1 > 0.0, "load checks require name and max_load_1"),
-            Kind::Systemd(c) => (!c.service.is_empty(), "systemd checks require name and service"),
-            Kind::Http(c) => (c.url.starts_with("http://") || c.url.starts_with("https://"), "http checks require name and an http(s) url"),
-            Kind::Tcp(c) => (!c.host.is_empty() && c.port > 0, "tcp checks require name, host, and port"),
-            Kind::Tls(c) => (!c.host.is_empty() && c.port > 0, "tls checks require name and host"),
-            Kind::Process(c) => (c.process.is_empty() != c.cmdline.is_empty(), "process checks require name and either process or cmdline"),
-            Kind::Container(c) => (!c.container.is_empty(), "container checks require name and container"),
-            Kind::Smart(c) => (c.device.starts_with("/dev/"), "smart checks require name and a /dev/ device"),
-            Kind::Heartbeat(c) => (c.token.len() >= 16 && c.period.0 > 0, "heartbeat checks require name, period, and a token of at least 16 characters"),
-            Kind::Command(c) => (!c.command.is_empty(), "command checks require name and command"),
+            Kind::Disk(c) => (
+                !c.path.is_empty() && c.max_used_percent > 0.0,
+                "disk checks require name, path, and max_used_percent",
+            ),
+            Kind::Memory(c) => (
+                c.min_available_mb > 0,
+                "memory checks require name and min_available_mb",
+            ),
+            Kind::Load(c) => (
+                c.max_load_1 > 0.0,
+                "load checks require name and max_load_1",
+            ),
+            Kind::Systemd(c) => (
+                !c.service.is_empty(),
+                "systemd checks require name and service",
+            ),
+            Kind::Http(c) => (
+                c.url.starts_with("http://") || c.url.starts_with("https://"),
+                "http checks require name and an http(s) url",
+            ),
+            Kind::Tcp(c) => (
+                !c.host.is_empty() && c.port > 0,
+                "tcp checks require name, host, and port",
+            ),
+            Kind::Tls(c) => (
+                !c.host.is_empty() && c.port > 0,
+                "tls checks require name and host",
+            ),
+            Kind::Process(c) => (
+                c.process.is_empty() != c.cmdline.is_empty(),
+                "process checks require name and either process or cmdline",
+            ),
+            Kind::Container(c) => (
+                !c.container.is_empty(),
+                "container checks require name and container",
+            ),
+            Kind::Smart(c) => (
+                c.device.starts_with("/dev/"),
+                "smart checks require name and a /dev/ device",
+            ),
+            Kind::Heartbeat(c) => (
+                c.token.len() >= 16 && c.period.0 > 0,
+                "heartbeat checks require name, period, and a token of at least 16 characters",
+            ),
+            Kind::Command(c) => (
+                !c.command.is_empty(),
+                "command checks require name and command",
+            ),
         };
         (!ok).then_some(message)
     }
@@ -343,7 +416,12 @@ pub struct Web {
 }
 impl Default for Web {
     fn default() -> Self {
-        Self { enabled: false, listen: "127.0.0.1:8080".into(), token_file: PathBuf::new(), secure_cookie: false }
+        Self {
+            enabled: false,
+            listen: "127.0.0.1:8080".into(),
+            token_file: PathBuf::new(),
+            secure_cookie: false,
+        }
     }
 }
 
@@ -360,13 +438,19 @@ pub struct Ai {
 }
 impl Default for Ai {
     fn default() -> Self {
-        Self { enabled: false, model: "claude-opus-5-6".into(), api_key_env: "ANTHROPIC_API_KEY".into(), auto: false }
+        Self {
+            enabled: false,
+            model: "claude-opus-5-6".into(),
+            api_key_env: "ANTHROPIC_API_KEY".into(),
+            auto: false,
+        }
     }
 }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path).with_context(|| format!("open {}", path.display()))?;
+        let raw =
+            std::fs::read_to_string(path).with_context(|| format!("open {}", path.display()))?;
         Self::parse(&raw)
     }
 
@@ -399,6 +483,12 @@ impl Config {
     /// Go treated an explicit "0s" as unset.
     fn set_defaults(&mut self) {
         let defaults = Config::default();
+        let network = (self.http_checks.iter_mut().map(|c| &mut c.spec.timeout))
+            .chain(self.tcp_checks.iter_mut().map(|c| &mut c.spec.timeout))
+            .chain(self.tls_checks.iter_mut().map(|c| &mut c.spec.timeout));
+        for timeout in network.filter(|t| t.0 <= 0) {
+            *timeout = ten_seconds();
+        }
         for (value, default) in [
             (&mut self.interval, defaults.interval),
             (&mut self.command_timeout, defaults.command_timeout),
@@ -412,29 +502,65 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        ensure!(self.interval >= GoDuration::secs(1), "interval must be at least 1s");
+        ensure!(
+            self.interval >= GoDuration::secs(1),
+            "interval must be at least 1s"
+        );
         let mut names = HashSet::new();
         let mut tokens = HashSet::new();
         for (common, kind) in self.checks() {
             if let Some(problem) = kind.problem() {
                 anyhow::bail!("{problem}");
             }
-            ensure!(!common.name.is_empty(), "{} checks require name", kind.name());
-            ensure!(names.insert(common.name.clone()), "check name {:?} is used twice", common.name);
-            ensure!(common.fail_threshold > 0, "{}: fail_threshold must be at least 1", common.name);
-            ensure!(common.escalation.iter().all(|l| !l.steps.is_empty()), "{}: escalation levels need steps", common.name);
+            ensure!(
+                !common.name.is_empty(),
+                "{} checks require name",
+                kind.name()
+            );
+            // Names are URL path segments.
+            ensure!(
+                !matches!(common.name.as_str(), "." | ".."),
+                "check name {:?} is reserved",
+                common.name
+            );
+            ensure!(
+                names.insert(common.name.clone()),
+                "check name {:?} is used twice",
+                common.name
+            );
+            ensure!(
+                common.fail_threshold > 0,
+                "{}: fail_threshold must be at least 1",
+                common.name
+            );
+            ensure!(
+                common.escalation.iter().all(|l| !l.steps.is_empty()),
+                "{}: escalation levels need steps",
+                common.name
+            );
             if let Kind::Heartbeat(h) = kind {
-                ensure!(tokens.insert(h.token), "{}: heartbeat token is used twice", common.name);
+                ensure!(
+                    tokens.insert(h.token),
+                    "{}: heartbeat token is used twice",
+                    common.name
+                );
             }
         }
         for window in &self.maintenance {
             crate::maintenance::validate(window)?;
             for check in &window.checks {
-                ensure!(names.contains(check), "maintenance {:?}: unknown check {check:?}", window.name);
+                ensure!(
+                    names.contains(check),
+                    "maintenance {:?}: unknown check {check:?}",
+                    window.name
+                );
             }
         }
         if self.web.enabled {
-            self.web.listen.parse::<std::net::SocketAddr>().context("web.listen must be an address and port, such as 127.0.0.1:8080")?;
+            self.web
+                .listen
+                .parse::<std::net::SocketAddr>()
+                .context("web.listen must be an address and port, such as 127.0.0.1:8080")?;
         }
         Ok(())
     }
@@ -468,7 +594,9 @@ mod tests {
 
     #[test]
     fn applies_defaults() {
-        let cfg = Config::parse(r#"{"disk_checks":[{"name":"root","path":"/","max_used_percent":90}]}"#).unwrap();
+        let cfg =
+            Config::parse(r#"{"disk_checks":[{"name":"root","path":"/","max_used_percent":90}]}"#)
+                .unwrap();
         assert_eq!(cfg.interval, GoDuration::secs(30));
         assert_eq!(cfg.command_timeout, GoDuration::secs(30));
         assert_eq!(cfg.alert_cooldown, GoDuration::secs(600));
@@ -498,13 +626,27 @@ mod tests {
         assert_eq!(cfg.interval, GoDuration::secs(30));
         let levels = cfg.systemd_checks[0].common.levels();
         assert_eq!(levels.len(), 2);
-        assert_eq!(levels[0].steps[1], Step::Builtin(Builtin::RestartService { service: "nginx".into() }));
+        assert_eq!(
+            levels[0].steps[1],
+            Step::Builtin(Builtin::RestartService {
+                service: "nginx".into()
+            })
+        );
         assert!(levels[1].approval);
     }
 
     #[test]
-    fn example_config_is_valid() {
+    fn zero_network_timeout_means_default() {
+        let cfg =
+            Config::parse(r#"{"tcp_checks":[{"name":"t","host":"h","port":1,"timeout":"0s"}]}"#)
+                .unwrap();
+        assert_eq!(cfg.tcp_checks[0].spec.timeout, GoDuration::secs(10));
+    }
+
+    #[test]
+    fn example_configs_are_valid() {
         Config::parse(include_str!("../configs/example.json")).unwrap();
+        Config::parse(include_str!("../configs/full-example.json")).unwrap();
     }
 
     #[test]

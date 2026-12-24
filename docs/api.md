@@ -25,6 +25,11 @@ Errors are `{"error": "message"}` with a 4xx or 5xx status.
 
 `CheckView` is `CheckState` plus `maintenance` (reason text or null), `has_fix` (bool) and `uptime_24h` (0-100 or null).
 
+- `samples` is thinned to 500 points, and each point prefers a failure from its time slice. Don't count failures from it; use `uptime_24h`.
+- `level` counts from 0. An audit entry with an empty `check` covers every check.
+- `metric` units depend on the kind: percent (disk), MB (memory), milliseconds (http, tcp), days left (tls), count (process), degrees Celsius (smart), seconds since the last ping (heartbeat).
+- `/api/settings` leaves out known secrets (webhook URLs, tokens, passwords), but shows check URLs and commands as written. Don't put passwords in them.
+
 ## Actions
 
 | Route | Body | Returns |
@@ -33,7 +38,7 @@ Errors are `{"error": "message"}` with a 4xx or 5xx status.
 | `POST /api/checks/{name}/reset` | none | 202; clears attempts so fixing starts again |
 | `POST /api/checks/{name}/diagnose` | none | `Diagnosis`; can take a minute; 409 if AI is off |
 | `POST /api/approvals/{id}` | `{"approve": true}` | the `Approval`; 409 if already decided or expired |
-| `POST /api/maintenance` | `{"reason", "checks": [names], "minutes", "starts_at"?}` | the `Maintenance`; no checks means all |
+| `POST /api/maintenance` | `{"reason", "checks": [names], "minutes", "starts_at"?}` | the `Maintenance`; no checks means all; the reason must be 1-200 characters |
 | `DELETE /api/maintenance/{id}` | | 204 |
 | `POST /api/alerts/test` | none | `[{channel, error}]` |
 

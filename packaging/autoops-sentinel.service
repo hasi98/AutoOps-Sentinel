@@ -6,10 +6,16 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/autoops-sentinel -config /etc/autoops-sentinel/config.json
+# Optional secrets, such as ANTHROPIC_API_KEY=...
+EnvironmentFile=-/etc/autoops-sentinel/env
 Restart=always
 RestartSec=5
 User=root
+# Fix commands need full root, so the usual sandboxing options stay off.
 NoNewPrivileges=false
+StateDirectory=autoops-sentinel
+StateDirectoryMode=0700
+LogsDirectory=autoops-sentinel
 
 [Install]
 WantedBy=multi-user.target
