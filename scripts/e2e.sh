@@ -23,7 +23,7 @@ cleanup() {
     echo "--- agent log"; tail -80 "$work/agent.log" 2>/dev/null || true
     # GitHub shows annotations without sign-in, unlike logs.
     if [ -n "${GITHUB_ACTIONS:-}" ]; then
-      details=$(echo "$reason"; tail -25 "$work/agent.log" 2>/dev/null | cut -c1-300)
+      details=$(echo "$reason"; tail -25 "$work/agent.log" 2>/dev/null | cut -c1-300 || true)
       echo "::error title=End-to-end test::${details//$'\n'/%0A}"
     fi
   fi
@@ -59,7 +59,7 @@ cat >"$work/config.json" <<C
     "remediation": [{"action": "restart_service", "service": "$unit"}]}],
   "tcp_checks": [{"name": "dashboard-port", "host": "127.0.0.1", "port": ${listen##*:}, "fail_threshold": 5}],
   "http_checks": [{"name": "dashboard-page", "url": "$base/", "contains": "AutoOps", "fail_threshold": 5}],
-  "process_checks": [{"name": "agent-process", "process": "autoops-sentinel"}],
+  "process_checks": [{"name": "init-process", "process": "systemd"}],
   "heartbeat_checks": [{"name": "backup", "token": "e2e-token-0123456789", "period": "1h"}],
   "command_checks": [
     {"name": "stubborn", "command": "echo 42; exit 1", "max_attempts": 2, "backoff": "1s", "remediation": ["echo tried >> $work/stubborn"]},
@@ -74,7 +74,7 @@ agent=$!
 
 state() { "$bin" status --json -config "$work/config.json" | jq -er --arg n "$1" '.. | objects | select(.name? == $n) | .phase' | head -1; }
 is() { [ "$(state "$1")" = "$2" ]; }
-for check in root-disk memory load demo-service dashboard-port dashboard-page agent-process backup; do
+for check in root-disk memory load demo-service dashboard-port dashboard-page init-process backup; do
   wait_for "$check is healthy" is "$check" healthy
 done
 

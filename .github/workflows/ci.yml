@@ -58,7 +58,7 @@ jobs:
           key: build-${{ hashFiles('Cargo.lock') }}
       - run: cargo build --release --locked --target "$TARGET"
       - name: End-to-end test with real systemd
-        run: sudo bash scripts/e2e.sh "target/$TARGET/release/autoops-sentinel"
+        run: sudo --preserve-env=GITHUB_ACTIONS bash scripts/e2e.sh "target/$TARGET/release/autoops-sentinel"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
