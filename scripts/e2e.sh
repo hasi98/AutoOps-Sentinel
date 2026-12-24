@@ -10,6 +10,8 @@ base="http://127.0.0.1:${listen##*:}"
 work=$(mktemp -d)
 unit=autoops-e2e-demo.service
 agent=
+reason="a command failed"
+trap 'reason="line $LINENO: $BASH_COMMAND"' ERR
 
 cleanup() {
   status=$?
@@ -17,14 +19,21 @@ cleanup() {
   systemctl stop "$unit" 2>/dev/null || true
   rm -f "/run/systemd/system/$unit"
   systemctl daemon-reload
-  [ $status -eq 0 ] || { echo "--- agent log"; tail -80 "$work/agent.log" 2>/dev/null || true; }
+  if [ $status -ne 0 ]; then
+    echo "--- agent log"; tail -80 "$work/agent.log" 2>/dev/null || true
+    # GitHub shows annotations without sign-in, unlike logs.
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+      details=$(echo "$reason"; tail -25 "$work/agent.log" 2>/dev/null | cut -c1-300)
+      echo "::error title=End-to-end test::${details//$'\n'/%0A}"
+    fi
+  fi
   rm -rf "$work"
   exit $status
 }
 trap cleanup EXIT
 
 pass() { echo "ok: $1"; }
-fail() { echo "FAILED: $1" >&2; exit 1; }
+fail() { reason="FAILED: $1"; echo "$reason" >&2; exit 1; }
 wait_for() { # description, command...
   local what=$1; shift
   for _ in $(seq 60); do if "$@" >/dev/null 2>&1; then pass "$what"; return; fi; sleep 0.5; done
