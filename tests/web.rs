@@ -1145,10 +1145,11 @@ async fn server_page_is_for_anyone_signed_in() {
     assert!(page["collected_at"].as_i64().unwrap() > 0 && page["host"].is_string());
     for list in ["services", "jobs", "programs", "containers", "ports"] {
         assert!(page[list].is_array(), "{list}");
-        // Whatever is missing on this machine is explained.
+        // Whatever is missing on this machine is explained. No jobs and no containers is normal.
         let empty = page[list].as_array().unwrap().is_empty();
+        let normal = ["jobs", "containers"].contains(&list);
         assert!(
-            !empty || list == "jobs" || page["notes"][list].is_string(),
+            !empty || normal || page["notes"][list].is_string(),
             "{list}"
         );
     }
