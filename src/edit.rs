@@ -1,6 +1,6 @@
 //! Changes the config file from the command line, keeping it valid.
 use crate::{
-    config::{Builtin, Check, Common, Config, DatabaseEngine, Kind, Step},
+    config::{Builtin, Check, Common, Config, Database, DatabaseEngine, Kind, Step},
     duration::GoDuration,
     exec, remediate,
 };
@@ -810,6 +810,15 @@ pub(crate) fn is_local(host: &str) -> bool {
     )
 }
 
+pub(crate) fn database_port(check: &Database) -> u16 {
+    match (check.port, check.engine) {
+        (0, DatabaseEngine::Postgres) => 5432,
+        (0, DatabaseEngine::Mysql) => 3306,
+        (0, DatabaseEngine::Redis) => 6379,
+        (port, _) => port,
+    }
+}
+
 /// Both checks watch the same thing, whatever their limits are.
 pub fn same_target(a: &Kind, b: &Kind) -> bool {
     let host = |a: &str, b: &str| a.eq_ignore_ascii_case(b) || (is_local(a) && is_local(b));
@@ -836,15 +845,7 @@ pub fn same_target(a: &Kind, b: &Kind) -> bool {
         (Kind::Tcp(a), Kind::Tcp(b)) => host(&a.host, &b.host) && a.port == b.port,
         (Kind::Tls(a), Kind::Tls(b)) => host(&a.host, &b.host) && a.port == b.port,
         (Kind::Database(a), Kind::Database(b)) => {
-            let port = |port: u16, engine| match (port, engine) {
-                (0, DatabaseEngine::Postgres) => 5432,
-                (0, DatabaseEngine::Mysql) => 3306,
-                (0, DatabaseEngine::Redis) => 6379,
-                (port, _) => port,
-            };
-            a.engine == b.engine
-                && host(&a.host, &b.host)
-                && port(a.port, a.engine) == port(b.port, b.engine)
+            a.engine == b.engine && host(&a.host, &b.host) && database_port(a) == database_port(b)
         }
         (Kind::Http(a), Kind::Http(b)) => path(&a.url, &b.url),
         _ => false,

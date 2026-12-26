@@ -11,6 +11,9 @@ use std::{
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
+    /// The file this was read from, for commands shown to the user. Empty when unknown.
+    #[serde(skip)]
+    pub path: PathBuf,
     pub interval: GoDuration,
     pub command_timeout: GoDuration,
     pub alert_cooldown: GoDuration,
@@ -65,6 +68,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            path: PathBuf::new(),
             interval: GoDuration::secs(30),
             command_timeout: GoDuration::secs(30),
             alert_cooldown: GoDuration::secs(600),
@@ -766,7 +770,9 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let raw =
             std::fs::read_to_string(path).with_context(|| format!("open {}", path.display()))?;
-        Self::parse(&raw)
+        let mut cfg = Self::parse(&raw)?;
+        cfg.path = std::path::absolute(path).unwrap_or_else(|_| path.into());
+        Ok(cfg)
     }
 
     pub fn parse(raw: &str) -> Result<Self> {

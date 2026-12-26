@@ -1123,3 +1123,60 @@ async fn sends_reports_and_stops() {
     phase("unhealthy").await;
     sender.abort();
 }
+
+#[tokio::test]
+async fn server_page_is_for_anyone_signed_in() {
+    let server = Server::new();
+    for path in ["/api/server", "/api/server/history"] {
+        assert_eq!(server.get(path).await.status, StatusCode::UNAUTHORIZED);
+    }
+    let mut server = server.into_signed_in().await;
+    let made = json!({"name": "eve", "password": PASSWORD, "role": "viewer"});
+    assert!(server.post("/api/users", made).await.status.is_success());
+    let reply = server.login_as("eve", PASSWORD).await;
+    let cookie = reply.headers[header::SET_COOKIE].to_str().unwrap();
+    server.cookie = cookie.split(';').next().unwrap().into();
+
+    let reply = server.get("/api/server").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.headers[header::CONTENT_TYPE], "application/json");
+    assert!(!reply.body.contains("SECRET"));
+    let page = reply.json();
+    assert!(page["collected_at"].as_i64().unwrap() > 0 && page["host"].is_string());
+    for list in ["services", "jobs", "programs", "containers", "ports"] {
+        assert!(page[list].is_array(), "{list}");
+        // Whatever is missing on this machine is explained.
+        let empty = page[list].as_array().unwrap().is_empty();
+        assert!(
+            !empty || list == "jobs" || page["notes"][list].is_string(),
+            "{list}"
+        );
+    }
+    let usage = &page["usage"];
+    assert!(usage["cores"].as_u64().unwrap() > 0);
+    for part in ["memory", "swap", "cpu_watch", "memory_watch", "swap_watch"] {
+        assert!(usage[part].is_object(), "{part}");
+    }
+    assert_eq!(usage["load"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        usage["cpu_watch"],
+        json!({"watched": [], "add": "sudo autoops-sentinel add cpu"})
+    );
+
+    let history = server.get("/api/server/history?hours=1").await;
+    assert_eq!(
+        (history.status, history.json()),
+        (StatusCode::OK, json!([]))
+    );
+    let bad = server.get("/api/server/history?hours=0").await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn server_page_can_be_off() {
+    let server = Server::with(json!({"server_page": false}));
+    let server = server.into_signed_in().await;
+    for path in ["/api/server", "/api/server/history"] {
+        assert_eq!(server.get(path).await.status, StatusCode::NOT_FOUND);
+    }
+}

@@ -7,49 +7,67 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     fs,
-    sync::{LazyLock, Mutex, PoisonError},
+    sync::{Mutex, PoisonError},
     time::Duration,
 };
 use tokio::sync::oneshot::{self, error::TryRecvError};
 
 /// Runs blocking work in its own thread, so a hung mount cannot stall the agent or its shutdown.
-/// While a check's earlier thread is still stuck, later runs wait on it instead of adding another.
+/// While an earlier thread with the same name is still stuck, later runs wait on it instead of
+/// adding another.
+pub(crate) struct Guard<T>(Mutex<BTreeMap<String, oneshot::Receiver<T>>>);
+
+impl<T: Send + 'static> Guard<T> {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::new(BTreeMap::new()))
+    }
+
+    pub(crate) async fn run(
+        &self,
+        name: &str,
+        timeout: Duration,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        let stuck = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+
+        let previous = stuck()
+            .remove(name)
+            .and_then(|mut rx| matches!(rx.try_recv(), Err(TryRecvError::Empty)).then_some(rx));
+        let mut rx = match previous {
+            Some(rx) => rx,
+            None => {
+                let (tx, rx) = oneshot::channel();
+                std::thread::Builder::new()
+                    .name("check".into())
+                    .spawn(move || {
+                        let _ = tx.send(work());
+                    })
+                    .map_err(|e| format!("start thread: {e}"))?;
+                rx
+            }
+        };
+        match tokio::time::timeout(timeout, &mut rx).await {
+            Ok(result) => result.map_err(|_| "check crashed".into()),
+            Err(_) => {
+                stuck().insert(name.to_owned(), rx);
+                Err(format!("timed out after {timeout:?}"))
+            }
+        }
+    }
+}
+
 pub(super) async fn blocking(
     name: &str,
     timeout: Duration,
     work: impl FnOnce() -> Outcome + Send + 'static,
 ) -> Outcome {
-    static STUCK: LazyLock<Mutex<HashMap<String, oneshot::Receiver<Outcome>>>> =
-        LazyLock::new(Mutex::default);
-    let stuck = || STUCK.lock().unwrap_or_else(PoisonError::into_inner);
-
-    let previous = stuck()
-        .remove(name)
-        .and_then(|mut rx| matches!(rx.try_recv(), Err(TryRecvError::Empty)).then_some(rx));
-    let mut rx = match previous {
-        Some(rx) => rx,
-        None => {
-            let (tx, rx) = oneshot::channel();
-            let spawned = std::thread::Builder::new()
-                .name("check".into())
-                .spawn(move || {
-                    let _ = tx.send(work());
-                });
-            if let Err(e) = spawned {
-                return unhealthy(format!("start thread: {e}"));
-            }
-            rx
-        }
-    };
-    match tokio::time::timeout(timeout, &mut rx).await {
-        Ok(result) => result.unwrap_or_else(|_| unhealthy("check crashed")),
-        Err(_) => {
-            stuck().insert(name.to_owned(), rx);
-            unhealthy(format!("timed out after {timeout:?}"))
-        }
-    }
+    static CHECKS: Guard<Outcome> = Guard::new();
+    CHECKS
+        .run(name, timeout, work)
+        .await
+        .unwrap_or_else(unhealthy)
 }
 
 pub async fn disk(name: &str, cfg: &Disk, timeout: Duration) -> Outcome {
@@ -74,6 +92,23 @@ fn blocks(_: &str) -> std::io::Result<(u64, u64)> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+/// Total bytes, and those available to unprivileged users.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // The width differs between targets.
+pub(crate) fn space(path: &str) -> std::io::Result<(u64, u64)> {
+    let stat = nix::sys::statvfs::statvfs(path)?;
+    let bytes = |blocks: u64| blocks.saturating_mul(stat.fragment_size() as u64);
+    Ok((
+        bytes(stat.blocks() as u64),
+        bytes(stat.blocks_available() as u64),
+    ))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn space(_: &str) -> std::io::Result<(u64, u64)> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 fn judge_disk(cfg: &Disk, total: u64, available: u64) -> Outcome {
     if total == 0 {
         return unhealthy("filesystem reports zero size");
@@ -86,7 +121,7 @@ fn judge_disk(cfg: &Disk, total: u64, available: u64) -> Outcome {
     outcome(used <= cfg.max_used_percent, detail, Some(used))
 }
 
-pub(super) fn read_proc(path: &str) -> Result<String, String> {
+pub(crate) fn read_proc(path: &str) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
 }
 
@@ -108,7 +143,7 @@ fn available_kb(meminfo: &str) -> Result<u64, String> {
     meminfo_kb(meminfo, "MemAvailable")
 }
 
-pub(super) fn meminfo_kb(meminfo: &str, field: &str) -> Result<u64, String> {
+pub(crate) fn meminfo_kb(meminfo: &str, field: &str) -> Result<u64, String> {
     meminfo
         .lines()
         .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))

@@ -4,7 +4,7 @@ use crate::{
     alert::{self, Alerter},
     config::{Config, Watchdog},
     engine::Engine,
-    error, hub, info,
+    error, hub, info, inventory,
     store::Store,
     warning, web,
 };
@@ -119,6 +119,7 @@ async fn run_until_changed(engine: &Engine, watch: &mut ConfigWatch) -> Result<C
     // Tasks of their own, so that nothing in them can stop healing. Dropping the set ends them.
     let mut extras = JoinSet::new();
     extras.spawn(hub::send_reports(cfg.clone(), store.clone()));
+    extras.spawn(inventory::keep_history(cfg.clone(), store.clone()));
     extras.spawn(hub::watch_servers(
         cfg.clone(),
         store.clone(),

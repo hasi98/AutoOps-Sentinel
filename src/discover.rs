@@ -54,7 +54,7 @@ impl Found {
 }
 
 /// Names and descriptions come from other programs and end up in a terminal.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(120).collect()
 }
 
@@ -174,6 +174,11 @@ fn watched(new: &New, cfg: &Config) -> bool {
     let Ok((_, kind)) = new.check() else {
         return true;
     };
+    cfg.checks().iter().any(|(_, other)| covers(other, &kind))
+}
+
+/// Whether the existing check `other` already watches what `kind` would.
+pub(crate) fn covers(other: &Kind, kind: &Kind) -> bool {
     // Another page of the same site watches the site too.
     let site = |url: &str| {
         let url = reqwest::Url::parse(url).ok()?;
@@ -181,12 +186,10 @@ fn watched(new: &New, cfg: &Config) -> bool {
         let host = if edit::is_local(host) { "local" } else { host };
         Some((host.to_owned(), url.port_or_known_default()))
     };
-    cfg.checks()
-        .into_iter()
-        .any(|(_, other)| match (&kind, &other) {
-            (Kind::Http(a), Kind::Http(b)) => site(&a.url) == site(&b.url),
-            _ => edit::same_target(&kind, &other),
-        })
+    match (kind, other) {
+        (Kind::Http(a), Kind::Http(b)) => site(&a.url) == site(&b.url),
+        _ => edit::same_target(kind, other),
+    }
 }
 
 async fn collect(cfg: &Config) -> Vec<Found> {
@@ -236,13 +239,13 @@ fn cores() -> usize {
 }
 
 #[derive(Debug, PartialEq)]
-struct Mount {
-    path: String,
+pub(crate) struct Mount {
+    pub(crate) path: String,
     kind: String,
 }
 
 /// Real, writable, local filesystems: one mount point for each device.
-fn mounts(proc_mounts: &str) -> Vec<Mount> {
+pub(crate) fn mounts(proc_mounts: &str) -> Vec<Mount> {
     const REAL: [&str; 11] = [
         "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "bcachefs", "ntfs3", "exfat",
     ];
@@ -323,6 +326,11 @@ fn space(mounts: &[Mount]) -> Vec<Found> {
         .collect()
 }
 
+/// How much memory should stay available, in MB.
+pub(crate) fn least_memory(total_mb: u64) -> u64 {
+    (total_mb / 20).clamp(32, 2048)
+}
+
 fn resources(meminfo: &str, cores: usize) -> Vec<Found> {
     let mb = |name: &str| {
         let line = meminfo.lines().find_map(|line| line.strip_prefix(name));
@@ -332,7 +340,7 @@ fn resources(meminfo: &str, cores: usize) -> Vec<Found> {
     let (memory, swap) = (mb("MemTotal:"), mb("SwapTotal:"));
     let mut found = vec![];
     if memory > 0 {
-        let least = (memory / 20).clamp(32, 2048).to_string();
+        let least = least_memory(memory).to_string();
         let reason = format!("this server has {memory} MB of memory");
         found.push(Found::new("memory".into(), &reason, "memory", &[&least]));
     }
@@ -480,6 +488,25 @@ const PLUMBING: &[&str] = &[
 const BY_SOCKET: [&str; 5] = ["ssh", "sshd", "docker", "containerd", "podman"];
 const OWN_UNIT_DIR: &str = "/etc/systemd/system/";
 
+/// The unit was made on this server, not by a package.
+pub(crate) fn own_unit(fragment_path: &str) -> bool {
+    fragment_path.starts_with(OWN_UNIT_DIR)
+}
+
+/// Starts by itself: at boot, or through its socket.
+pub(crate) fn starts_itself(name: &str, file_state: &str) -> bool {
+    file_state.starts_with("enabled") || file_state == "generated" || BY_SOCKET.contains(&name)
+}
+
+/// These run and end, so "not running" is normal.
+pub(crate) fn one_time(kind: &str, remain_after_exit: &str) -> bool {
+    kind == "oneshot" && remain_after_exit != "yes"
+}
+
+pub(crate) fn is_plumbing(name: &str, own: bool) -> bool {
+    PLUMBING.iter().any(|start| name.starts_with(start)) && (!own || name.starts_with("systemd-"))
+}
+
 async fn services() -> Vec<Found> {
     let list = [
         "list-units",
@@ -521,19 +548,12 @@ fn suggest_services(show: &str) -> Vec<Found> {
                 .collect();
             let get = |key| unit.get(key).copied().unwrap_or_default();
             let name = get("Id").strip_suffix(".service")?;
-            let own = get("FragmentPath").starts_with(OWN_UNIT_DIR);
-            let enabled = get("UnitFileState").starts_with("enabled")
-                || get("UnitFileState") == "generated"
-                || BY_SOCKET.contains(&name);
-            // These run and end, so "not running" is normal.
-            let one_time = get("Type") == "oneshot" && get("RemainAfterExit") != "yes";
-            let plumbing = PLUMBING.iter().any(|start| name.starts_with(start))
-                && (!own || name.starts_with("systemd-"));
+            let own = own_unit(get("FragmentPath"));
             if name.is_empty()
                 || name.starts_with("autoops")
-                || one_time
-                || plumbing
-                || !(own || enabled)
+                || one_time(get("Type"), get("RemainAfterExit"))
+                || is_plumbing(name, own)
+                || !(own || starts_itself(name, get("UnitFileState")))
             {
                 return None;
             }
@@ -550,14 +570,20 @@ fn suggest_services(show: &str) -> Vec<Found> {
 
 // ---- containers ----
 
-async fn containers() -> Vec<Found> {
-    // The container check asks Docker first too.
-    let mut engine = "docker";
-    let mut out = exec::run(engine, &["ps", "-aq"], TIMEOUT).await;
-    if out.error == exec::not_installed(engine) {
-        engine = "podman";
-        out = exec::run(engine, &["ps", "-aq"], TIMEOUT).await;
+/// Runs Docker, or Podman without it, like the container check. Also returns which one.
+pub(crate) async fn container_engine(
+    args: &[&str],
+    timeout: Duration,
+) -> (&'static str, exec::Output) {
+    let out = exec::run("docker", args, timeout).await;
+    if out.error != exec::not_installed("docker") {
+        return ("docker", out);
     }
+    ("podman", exec::run("podman", args, timeout).await)
+}
+
+async fn containers() -> Vec<Found> {
+    let (engine, out) = container_engine(&["ps", "-aq"], TIMEOUT).await;
     if !out.ok() {
         return vec![];
     }
@@ -700,6 +726,17 @@ fn host(ip: IpAddr) -> String {
     }
 }
 
+/// What to write after "add database" for a port that a known database uses.
+pub(crate) fn database_args(addr: &SocketAddr) -> Option<Vec<String>> {
+    let (_, engine, _) = DATABASES.iter().find(|(port, ..)| *port == addr.port())?;
+    let mut args = vec![(*engine).to_owned()];
+    // The defaults already mean this server and the usual port.
+    if addr.ip() != Ipv4Addr::LOCALHOST {
+        args.push(addr.to_string());
+    }
+    Some(args)
+}
+
 fn known_ports(open: &BTreeSet<SocketAddr>) -> Vec<Found> {
     let place = |addr: &SocketAddr| {
         if addr.ip().is_loopback() {
@@ -712,14 +749,9 @@ fn known_ports(open: &BTreeSet<SocketAddr>) -> Vec<Found> {
         let (_, engine, label) = DATABASES.iter().find(|(port, ..)| *port == addr.port())?;
         let reason = format!("something listens on port {}, used by {label}", addr.port());
         let id = format!("database:{engine}{}", place(addr));
-        let addr = addr.to_string();
-        // The defaults already mean this server and the usual port.
-        let args: &[&str] = if addr.starts_with("127.0.0.1:") {
-            &[engine]
-        } else {
-            &[engine, &addr]
-        };
-        Found::new(id, &reason, "database", args)
+        let args = database_args(addr)?;
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        Found::new(id, &reason, "database", &args)
     };
     let store = |addr: &SocketAddr| {
         let (port, label) = STORES.iter().find(|(port, _)| *port == addr.port())?;
@@ -735,19 +767,9 @@ fn known_ports(open: &BTreeSet<SocketAddr>) -> Vec<Found> {
 /// Where to reach the listening ports in /proc/net/tcp and tcp6, one address for each port.
 fn listening(proc_net: &str) -> BTreeSet<SocketAddr> {
     let mut ports = BTreeMap::<u16, IpAddr>::new();
-    for line in proc_net.lines() {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        // 0A is LISTEN.
-        if words.get(3) != Some(&"0A") {
-            continue;
-        }
-        let Some((ip, port)) = words[1].split_once(':') else {
-            continue;
-        };
-        let (Some(ip), Ok(port)) = (hex_ip(ip), u16::from_str_radix(port, 16)) else {
-            continue;
-        };
-        let ip = match ip.to_canonical() {
+    for socket in proc_net.lines().filter_map(|line| socket(line, LISTEN)) {
+        let port = socket.addr.port();
+        let ip = match socket.addr.ip() {
             ip if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
             ip => ip,
         };
@@ -761,6 +783,31 @@ fn listening(proc_net: &str) -> BTreeSet<SocketAddr> {
         .into_iter()
         .map(|(port, ip)| SocketAddr::new(ip, port))
         .collect()
+}
+
+/// The state of a TCP socket that waits for connections, in /proc/net/tcp.
+pub(crate) const LISTEN: &str = "0A";
+
+pub(crate) struct Socket {
+    pub(crate) addr: SocketAddr,
+    /// 0 when it belongs to the kernel.
+    pub(crate) inode: u64,
+}
+
+/// Reads a line of /proc/net/{tcp,tcp6,udp,udp6}. None when it is not in this state.
+pub(crate) fn socket(line: &str, state: &str) -> Option<Socket> {
+    let mut words = line.split_whitespace();
+    let (ip, port) = words.nth(1)?.split_once(':')?;
+    if words.nth(1)? != state {
+        return None;
+    }
+    let ip = hex_ip(ip)?.to_canonical();
+    let port = u16::from_str_radix(port, 16).ok()?;
+    let inode = words.nth(5).and_then(|inode| inode.parse().ok());
+    Some(Socket {
+        addr: SocketAddr::new(ip, port),
+        inode: inode.unwrap_or(0),
+    })
 }
 
 /// The kernel prints addresses as 32-bit words in the machine's byte order (little-endian here).
