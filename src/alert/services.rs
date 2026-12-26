@@ -407,7 +407,8 @@ pub(super) fn pagerduty_actions(event: &AlertEvent) -> &'static [&'static str] {
         // Opened and closed at once: a test should reach the phone, but leave nothing behind.
         ("test", _) => &["trigger", "resolve"],
         ("recovered" | "remediated", _) => &["resolve"],
-        ("summary" | "group", _) | (_, Severity::Info) => &[],
+        // The engine never announces the end of a forecast or anomaly, so an incident would stay open.
+        ("summary" | "group" | "forecast" | "anomaly", _) | (_, Severity::Info) => &[],
         _ => &["trigger"],
     }
 }
