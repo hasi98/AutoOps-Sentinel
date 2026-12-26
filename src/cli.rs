@@ -2,7 +2,6 @@
 use crate::{
     agent,
     alert::Alerter,
-    config::Config,
     discover,
     duration::GoDuration,
     edit, hub, install,
@@ -17,6 +16,18 @@ use std::{
     process::ExitCode,
     sync::Arc,
 };
+
+/// These read their own flags, such as `--name`.
+const SETUP: [&str; 8] = [
+    "add",
+    "remove",
+    "set",
+    "channel",
+    "discover",
+    "install",
+    "uninstall",
+    "update",
+];
 
 const USAGE: &str = "\
 Usage: autoops-sentinel [flags] [command]
@@ -38,13 +49,18 @@ Commands:
   test-alerts                   send a test alert to every channel
   token                         show the dashboard login token
 
-Setup (add the word help for details, such as: add help):
-  discover                      find services, sites, containers and disks to watch
-  add, remove, set              change checks and settings in the config file
-  channel                       set up an alert channel
+Setup (for details add the word help, such as: add help):
+  discover [add <id...>|all]    find services, sites, containers and disks to watch
+  add <what> ...                watch something, such as: add service nginx
+  remove <check>                stop watching something
+  set <check|settings> <setting> <value>
+                                change a check, or the agent itself
+  channel <name> [remove]       set up alerts by telegram, ntfy, email, slack and more
   user                          manage dashboard accounts
   server                        manage servers that report to this hub
-  install, uninstall, update    install the service, or get the newest release
+  install                       install or repair the service on this server
+  update [--check]              get the newest release
+  uninstall                     remove the service, but keep its config and history
 
 Flags:
   -config string   path to config file (default \"/etc/autoops-sentinel/config.json\")
@@ -129,7 +145,14 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
         command: vec![],
     };
     while let Some(arg) = raw.next() {
+        let setup = args
+            .command
+            .first()
+            .is_some_and(|c| SETUP.contains(&c.as_str()));
         if arg == "--" {
+            if setup {
+                args.command.push(arg);
+            }
             args.command.extend(raw);
             break;
         }
@@ -152,8 +175,12 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "once" => &mut args.once,
             "dry-run" => &mut args.dry_run,
-            "version" => &mut args.version,
             "json" => &mut args.json,
+            _ if setup => {
+                args.command.push(arg);
+                continue;
+            }
+            "version" => &mut args.version,
             "h" | "help" => &mut args.help,
             _ => return Err(format!("flag provided but not defined: -{name}")),
         };
@@ -206,8 +233,7 @@ impl<'a> Command<'a> {
     }
 
     async fn execute(self, config: &Path, json: bool) -> Result<()> {
-        let cfg =
-            Config::load(config).with_context(|| format!("load config {}", config.display()))?;
+        let cfg = edit::load(config)?;
         let names: Vec<String> = cfg
             .checks()
             .into_iter()
@@ -518,6 +544,18 @@ mod tests {
             args("history root --config c --json").unwrap()
         );
         assert_eq!(args("run -- -odd").unwrap().command, ["run", "-odd"]);
+    }
+
+    #[test]
+    fn setup_commands_get_their_own_flags() {
+        let parsed = args("add service x --name y -config c --help -- -z").unwrap();
+        assert_eq!(parsed.config, PathBuf::from("c"));
+        assert_eq!(
+            parsed.command,
+            ["add", "service", "x", "--name", "y", "--help", "--", "-z"]
+        );
+        assert!(!parsed.help && args("discover --json").unwrap().json);
+        assert!(args("status --name y").is_err());
     }
 
     #[test]
