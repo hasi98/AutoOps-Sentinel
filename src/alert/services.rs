@@ -509,11 +509,13 @@ pub(super) mod tests {
         let received = bodies.clone();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
-                let mut raw = String::new();
-                let mut buffer = [0; 4096];
-                let body = loop {
-                    let n = socket.read(&mut buffer).await.unwrap();
-                    raw.push_str(std::str::from_utf8(&buffer[..n]).unwrap());
+                let mut bytes = vec![];
+                let (raw, body) = loop {
+                    assert!(socket.read_buf(&mut bytes).await.unwrap() > 0, "cut off");
+                    // A read may end in the middle of a character.
+                    let Ok(raw) = std::str::from_utf8(&bytes) else {
+                        continue;
+                    };
                     let Some((head, body)) = raw.split_once("\r\n\r\n") else {
                         continue;
                     };
@@ -525,11 +527,11 @@ pub(super) mod tests {
                         .parse()
                         .unwrap();
                     if body.len() >= length {
-                        break body.to_owned();
+                        break (raw, body.to_owned());
                     }
                 };
                 received.lock().unwrap().push(body);
-                let text = answer(&raw);
+                let text = answer(raw);
                 let answer = format!(
                     "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{text}",
                     text.len()
