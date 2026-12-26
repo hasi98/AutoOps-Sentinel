@@ -282,6 +282,7 @@ mod tests {
         let cfg = Disk {
             path: "/".into(),
             max_used_percent: 90.0,
+            forecast_days: 0,
         };
         let out = judge_disk(&cfg, 1000, 100);
         assert_eq!(
@@ -433,6 +434,7 @@ mod tests {
             &Disk {
                 path: "/".into(),
                 max_used_percent: 100.0,
+                forecast_days: 0,
             },
             timeout,
         )

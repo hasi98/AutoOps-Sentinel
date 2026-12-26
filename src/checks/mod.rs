@@ -1,8 +1,13 @@
 //! One function per check kind. Checks never fail: a problem is an unhealthy outcome.
 mod jobs;
 mod network;
+mod probes;
+mod resources;
 mod services;
 mod system;
+mod watch;
+
+pub use watch::file_key;
 
 use crate::{config::Kind, model::Outcome, store::Store};
 use std::time::Duration;
@@ -22,6 +27,18 @@ pub async fn run(name: &str, kind: &Kind, store: &Store, timeout: Duration) -> O
         Kind::Tls(c) => network::tls(c).await,
         Kind::Heartbeat(c) => jobs::heartbeat(name, c, store),
         Kind::Command(c) => jobs::command(c, timeout).await,
+        Kind::Cpu(c) => resources::cpu(c).await,
+        Kind::Swap(c) => resources::swap(c),
+        Kind::Inode(c) => resources::inode(c, timeout).await,
+        Kind::Network(c) => resources::network(c).await,
+        Kind::Temperature(c) => resources::temperature(c),
+        Kind::Gpu(c) => resources::gpu(c, timeout).await,
+        Kind::Ping(c) => probes::ping(c).await,
+        Kind::Dns(c) => probes::dns(c).await,
+        Kind::Database(c) => probes::database(c).await,
+        Kind::Log(c) => watch::log(name, c, store, timeout).await,
+        Kind::Login(c) => watch::login(c, timeout).await,
+        Kind::File(c) => watch::file(name, c, store).await,
     }
 }
 

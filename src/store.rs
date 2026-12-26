@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 /// Longest detail or output text kept.
 const MAX_TEXT: usize = 64 * 1024;
 
@@ -50,6 +50,16 @@ CREATE TABLE diagnoses (
 CREATE INDEX diagnoses_check_time ON diagnoses (check_name, time);
 ";
 
+/// Added in version 2. Secrets are stored hashed.
+const SCHEMA_2: &str = "
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE users (name TEXT PRIMARY KEY, role TEXT NOT NULL, password TEXT NOT NULL, created_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE sessions (id TEXT PRIMARY KEY, user TEXT NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE servers (
+    name TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, added_at INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL DEFAULT 0, report TEXT) WITHOUT ROWID;
+";
+
 const APPROVAL: &str = "id, check_name, level, actions, detail, status, requested_at, expires_at, decided_at, decided_by";
 
 /// Cheap to clone. Calls are short and synchronous.
@@ -83,6 +93,9 @@ impl Store {
         );
         if version == 0 {
             tx.execute_batch(SCHEMA)?;
+        }
+        if version < 2 {
+            tx.execute_batch(SCHEMA_2)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -96,11 +109,34 @@ impl Store {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn execute(&self, sql: &str, params: impl Params) -> Result<usize> {
+    /// For modules that own a table, such as `web::auth` with users and sessions.
+    pub(crate) fn execute(&self, sql: &str, params: impl Params) -> Result<usize> {
         Ok(self.conn().prepare_cached(sql)?.execute(params)?)
     }
 
-    fn rows<T>(
+    /// A small persistent value, such as a file's accepted hash.
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        let found = self.rows(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )?;
+        Ok(found.into_iter().next())
+    }
+
+    /// `None` deletes it.
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<()> {
+        match value {
+            Some(value) => self.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?,
+            None => self.execute("DELETE FROM settings WHERE key = ?1", params![key])?,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn rows<T>(
         &self,
         sql: &str,
         params: impl Params,

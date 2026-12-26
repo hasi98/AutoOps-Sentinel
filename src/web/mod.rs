@@ -1,6 +1,7 @@
 //! Dashboard and JSON API. See docs/api.md.
 mod api;
 mod auth;
+pub mod users;
 
 use crate::{
     alert::Alerter,
@@ -127,8 +128,8 @@ pub fn router(app: App, token: String) -> Router {
         .layer(middleware::from_fn(security_headers))
 }
 
-/// Binds `cfg.web.listen` and serves until dropped.
-pub async fn serve(app: App) -> Result<()> {
+/// Binds `cfg.web.listen` and serves until `stop` resolves, then finishes open requests.
+pub async fn serve(app: App, stop: impl Future<Output = ()> + Send + 'static) -> Result<()> {
     let (token, path) = token(&app.cfg)?;
     let listen = app.cfg.web.listen.clone();
     let listener = tokio::net::TcpListener::bind(&listen)
@@ -146,6 +147,7 @@ pub async fn serve(app: App) -> Result<()> {
         listener,
         router(app, token).into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(stop)
     .await?;
     Ok(())
 }

@@ -150,7 +150,8 @@ pub struct Diagnosis {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlertEvent {
     pub check: String,
-    /// unhealthy, remediation_failed, remediation_ineffective, remediated, approval_needed, gave_up, recovered
+    /// unhealthy, remediation_failed, remediation_ineffective, remediated, approval_needed, gave_up, recovered,
+    /// forecast, anomaly, server_silent, summary, group
     pub status: String,
     pub detail: String,
     /// RFC 3339, UTC.
@@ -185,4 +186,40 @@ pub enum Request {
     RunNow(String),
     /// Forget attempts and level so fixing starts again.
     Reset(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Reads everything, changes nothing.
+    Viewer,
+    Admin,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct User {
+    pub name: String,
+    pub role: Role,
+    pub created_at: i64,
+}
+
+/// What a server sends to its hub.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    pub host: String,
+    pub version: String,
+    /// Seconds until the next report is due.
+    pub interval: i64,
+    pub checks: Vec<CheckState>,
+    pub pending_approvals: Vec<Approval>,
+}
+
+/// A server that reports to this hub.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Server {
+    pub name: String,
+    pub added_at: i64,
+    /// 0 before the first report.
+    pub last_seen: i64,
+    pub report: Option<Report>,
 }

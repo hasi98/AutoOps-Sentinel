@@ -1,13 +1,14 @@
 //! Command line: the Go version's flags plus subcommands.
 use crate::{
+    agent,
     alert::Alerter,
     config::Config,
+    discover,
     duration::GoDuration,
-    engine::Engine,
-    error, info,
+    edit, hub, install,
     model::{AuditEntry, CheckState, FixResult, Request, now},
     store::Store,
-    warning, web,
+    web,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -15,7 +16,6 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
-    time::Duration,
 };
 
 const USAGE: &str = "\
@@ -37,6 +37,14 @@ Commands:
   reset <check>                 forget failed attempts so fixing starts again
   test-alerts                   send a test alert to every channel
   token                         show the dashboard login token
+
+Setup (add the word help for details, such as: add help):
+  discover                      find services, sites, containers and disks to watch
+  add, remove, set              change checks and settings in the config file
+  channel                       set up an alert channel
+  user                          manage dashboard accounts
+  server                        manage servers that report to this hub
+  install, uninstall, update    install the service, or get the newest release
 
 Flags:
   -config string   path to config file (default \"/etc/autoops-sentinel/config.json\")
@@ -74,9 +82,21 @@ pub async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args.command.is_empty() {
-        return agent(&args).await;
+        return agent::run(&args.config, args.once, args.dry_run).await;
     }
     let command: Vec<&str> = args.command.iter().map(String::as_str).collect();
+    // These work without a valid config file, or change it.
+    let result = match command[0] {
+        "discover" => Some(discover::run(&args.config, &command[1..], args.json).await),
+        "add" | "remove" | "set" | "channel" => Some(edit::run(&args.config, &command).await),
+        "install" | "uninstall" | "update" => Some(install::run(&args.config, &command).await),
+        "user" => Some(web::users::run(&args.config, &command[1..])),
+        "server" => Some(hub::run(&args.config, &command[1..])),
+        _ => None,
+    };
+    if let Some(result) = result {
+        return finish(result);
+    }
     let Some(command) = Command::parse(&command) else {
         eprint!(
             "unknown command or wrong arguments: {}\n{USAGE}",
@@ -84,7 +104,11 @@ pub async fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    match command.execute(&args.config, args.json).await {
+    finish(command.execute(&args.config, args.json).await)
+}
+
+fn finish(result: Result<()>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -144,110 +168,6 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
         };
     }
     Ok(args)
-}
-
-async fn agent(args: &Args) -> ExitCode {
-    let cfg = match Config::load(&args.config) {
-        Ok(cfg) => Arc::new(cfg),
-        Err(e) => {
-            error!("load config", "path" => args.config.display(), "error" => format!("{e:#}"));
-            return ExitCode::FAILURE;
-        }
-    };
-    let store = Store::open(&cfg.state_dir).or_else(|e| {
-        warning!("open state database, using memory only", "path" => cfg.state_dir.display(), "error" => format!("{e:#}"));
-        Store::in_memory()
-    });
-    let store = match store {
-        Ok(store) => store,
-        Err(e) => {
-            error!("open state database", "error" => format!("{e:#}"));
-            return ExitCode::FAILURE;
-        }
-    };
-    let alerter = Alerter::new(cfg.clone(), store.clone());
-    let engine = Engine {
-        cfg,
-        store,
-        alerter,
-        dry_run: args.dry_run,
-    };
-    if args.once {
-        once(engine).await
-    } else {
-        daemon(engine).await
-    }
-}
-
-async fn once(engine: Engine) -> ExitCode {
-    let result = tokio::select! {
-        result = engine.run_once() => result,
-        () = shutdown() => Err(anyhow::anyhow!("interrupted")),
-    };
-    engine.alerter.flush(Duration::from_secs(15)).await;
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            error!("run once", "error" => format!("{e:#}"));
-            ExitCode::FAILURE
-        }
-    }
-}
-
-async fn daemon(engine: Engine) -> ExitCode {
-    let Engine {
-        cfg,
-        store,
-        alerter,
-        dry_run,
-    } = engine.clone();
-    if cfg.web.enabled {
-        let app = web::App {
-            cfg,
-            store,
-            alerter: alerter.clone(),
-            dry_run,
-        };
-        // Its own task, so that nothing in the dashboard can stop healing.
-        tokio::spawn(async move {
-            if let Err(e) = web::serve(app).await {
-                error!("web dashboard stopped", "error" => format!("{e:#}"));
-            }
-        });
-    }
-    let stopped = tokio::select! {
-        result = engine.run() => result.err().map_or_else(String::new, |e| format!("{e:#}")),
-        () = alerter.run() => "alert delivery ended".into(),
-        () = shutdown() => {
-            info!("autoops sentinel stopped");
-            return ExitCode::SUCCESS;
-        }
-    };
-    error!("agent stopped", "error" => stopped);
-    ExitCode::FAILURE
-}
-
-/// Resolves on SIGINT or SIGTERM.
-async fn shutdown() {
-    let interrupt = async {
-        if tokio::signal::ctrl_c().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut signal) => _ = signal.recv().await,
-            Err(_) => std::future::pending().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        () = interrupt => {}
-        () = terminate => {}
-    }
 }
 
 enum Command<'a> {

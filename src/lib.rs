@@ -1,11 +1,16 @@
+pub mod agent;
 pub mod ai;
 pub mod alert;
 pub mod checks;
 pub mod cli;
 pub mod config;
+pub mod discover;
 pub mod duration;
+pub mod edit;
 pub mod engine;
 pub mod exec;
+pub mod hub;
+pub mod install;
 pub mod log;
 pub mod maintenance;
 pub mod model;

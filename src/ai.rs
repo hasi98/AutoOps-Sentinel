@@ -560,7 +560,8 @@ mod tests {
         assert_eq!(
             commands(&Kind::Disk(Disk {
                 path: "-x".into(),
-                max_used_percent: 1.0
+                max_used_percent: 1.0,
+                forecast_days: 0,
             }))
             .len(),
             1
