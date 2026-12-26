@@ -16,4 +16,5 @@ pub mod maintenance;
 pub mod model;
 pub mod remediate;
 pub mod store;
+pub mod trends;
 pub mod web;

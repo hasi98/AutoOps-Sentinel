@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/autoops-sentinel -config /etc/autoops-sentinel/config.json
+ExecReload=/bin/kill -HUP $MAINPID
 # Optional secrets, such as ANTHROPIC_API_KEY=...
 EnvironmentFile=-/etc/autoops-sentinel/env
 Restart=always
