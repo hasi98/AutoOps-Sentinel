@@ -1300,11 +1300,11 @@ function containersSection({ containers, notes }) {
 }
 
 function portsSection({ ports, notes }) {
-  const shown = pick(ports, p => [String(p.port), p.program, p.address, p.public ? 'public reachable from other machines' : 'only from this server']);
+  const shown = pick(ports, p => [String(p.port), p.protocol, p.program, p.address, p.public ? 'public reachable from other machines' : 'only from this server']);
   return thingSection('Open ports', 'ports', {
     items: ports, note: notes.ports, shown, none: 'No program is waiting for connections.',
     intro: 'A port is a numbered door where a program waits for connections. A public one also listens to other machines, not only to this server itself.',
-    body: things(withKeys(shown, p => `${p.port} ${p.address} ${p.program}`).map(([key, p]) => thing(key, `Port ${p.port}`, p.program || 'Program not known',
+    body: things(withKeys(shown, p => `${p.port} ${p.protocol} ${p.address} ${p.program}`).map(([key, p]) => thing(key, `Port ${p.port}${p.protocol === 'udp' ? ' (UDP)' : ''}`, p.program || 'Program not known',
       p.public ? h('span', null, h('strong', null, 'Public: '), 'reachable from other machines unless a firewall blocks it') : 'Only from this server',
       ['listens on ', h('code', null, p.address)],
       watchMark(p, `port-${key}`, `port ${p.port}`))), 'Open ports'),
