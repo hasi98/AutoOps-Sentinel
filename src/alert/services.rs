@@ -1,6 +1,7 @@
 //! The services alerts go to, and the message format of each.
+use super::schedule;
 use crate::{
-    config::{Config, Email},
+    config::{Config, Email, Ntfy},
     model::{AlertEvent, Severity},
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -8,14 +9,33 @@ use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::header::ContentType,
     transport::smtp::authentication::Credentials,
 };
-use reqwest::{Client, StatusCode, header::RETRY_AFTER, redirect::Policy};
+use reqwest::{
+    Client, RequestBuilder, Response, StatusCode, header::RETRY_AFTER, redirect::Policy,
+};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{error::Error, fmt, sync::OnceLock, time::Duration};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const EMAIL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_ERROR_BODY: usize = 64 * 1024;
 
-/// Names of configured channels: webhook, slack, discord, telegram, email.
+/// Fixed service addresses, replaced in tests.
+pub(super) struct Apis {
+    pub telegram: String,
+    pub pagerduty: String,
+}
+
+impl Default for Apis {
+    fn default() -> Self {
+        Self {
+            telegram: "https://api.telegram.org".into(),
+            pagerduty: "https://events.pagerduty.com".into(),
+        }
+    }
+}
+
+/// Names of configured channels: webhook, slack, discord, telegram, email, ntfy, pagerduty.
 pub fn channels(cfg: &Config) -> Vec<&'static str> {
     let c = &cfg.channels;
     [
@@ -30,14 +50,26 @@ pub fn channels(cfg: &Config) -> Vec<&'static str> {
         ),
         ("telegram", c.telegram.is_some()),
         ("email", c.email.is_some()),
+        ("ntfy", c.ntfy.is_some()),
+        ("pagerduty", c.pagerduty.is_some()),
     ]
     .into_iter()
     .filter_map(|(name, configured)| configured.then_some(name))
     .collect()
 }
 
+/// Channels read by programs, which get every event on its own and at once.
+pub(super) fn is_machine(channel: &str) -> bool {
+    matches!(channel, "webhook" | "pagerduty")
+}
+
 /// Delivers one event to one channel. Errors never contain URLs or tokens.
-pub async fn deliver(cfg: &Config, channel: &str, event: &AlertEvent) -> Result<()> {
+pub(super) async fn deliver(
+    cfg: &Config,
+    apis: &Apis,
+    channel: &str,
+    event: &AlertEvent,
+) -> Result<()> {
     let c = &cfg.channels;
     let missing = || anyhow!("{channel} is not configured");
     match channel {
@@ -62,11 +94,30 @@ pub async fn deliver(cfg: &Config, channel: &str, event: &AlertEvent) -> Result<
         }
         "telegram" => {
             let telegram = c.telegram.as_ref().with_context(missing)?;
-            let url = format!(
-                "https://api.telegram.org/bot{}/sendMessage",
-                telegram.bot_token
-            );
-            post(channel, &url, &telegram_message(&telegram.chat_id, event)).await
+            let message = telegram_message(&telegram.chat_id, event);
+            telegram_call(apis, &telegram.bot_token, "sendMessage", &message)
+                .await
+                .map(drop)
+        }
+        "ntfy" => {
+            let ntfy = c.ntfy.as_ref().with_context(missing)?;
+            // The topic goes in the body: a URL ends up in the logs of proxies.
+            let mut request = http()?.post(&ntfy.server).json(&ntfy_message(ntfy, event));
+            if !ntfy.token.is_empty() {
+                request = request.bearer_auth(&ntfy.token);
+            }
+            send(channel, request, &[&ntfy.topic, &ntfy.token])
+                .await
+                .map(drop)
+        }
+        "pagerduty" => {
+            let key = &c.pagerduty.as_ref().with_context(missing)?.routing_key;
+            let url = format!("{}/v2/enqueue", apis.pagerduty);
+            for action in pagerduty_actions(event) {
+                let body = pagerduty_event(key, action, event);
+                send(channel, http()?.post(&url).json(&body), &[key]).await?;
+            }
+            Ok(())
         }
         "email" => email(c.email.as_ref().with_context(missing)?, event).await,
         _ => Err(missing()),
@@ -77,7 +128,7 @@ pub async fn deliver(cfg: &Config, channel: &str, event: &AlertEvent) -> Result<
 #[derive(Debug)]
 pub(super) struct Rejected {
     channel: String,
-    status: StatusCode,
+    pub status: StatusCode,
     reason: String,
     /// Seconds, from a 429's Retry-After header.
     pub retry_after: Option<i64>,
@@ -116,16 +167,39 @@ pub(crate) fn http() -> Result<&'static Client> {
 }
 
 async fn post(channel: &str, url: &str, body: &Value) -> Result<()> {
-    let response = http()?
-        .post(url)
-        .timeout(HTTP_TIMEOUT)
-        .json(body)
-        .send()
+    send(channel, http()?.post(url).json(body), &[])
+        .await
+        .map(drop)
+}
+
+/// Calls a Bot API method.
+pub(super) async fn telegram_call(
+    apis: &Apis,
+    token: &str,
+    method: &str,
+    body: &Value,
+) -> Result<Response> {
+    let url = format!("{}/bot{token}/{method}", apis.telegram);
+    let mut request = http()?.post(url).json(body);
+    if let Some(wait) = body["timeout"].as_u64() {
+        // Telegram answers a long poll only when that time is over.
+        request = request.timeout(HTTP_TIMEOUT + Duration::from_secs(wait));
+    }
+    send("telegram", request, &[token]).await
+}
+
+/// Reasons that contain one of `secrets` are left out of the error.
+async fn send(channel: &str, request: RequestBuilder, secrets: &[&str]) -> Result<Response> {
+    let (client, request) = request.build_split();
+    let mut request = request.map_err(|e| anyhow!(describe(&e.without_url())))?;
+    request.timeout_mut().get_or_insert(HTTP_TIMEOUT);
+    let response = client
+        .execute(request)
         .await
         .map_err(|e| anyhow!(describe(&e.without_url())))?;
     let status = response.status();
     if status.is_success() {
-        return Ok(());
+        return Ok(response);
     }
     let retry_after = (status == StatusCode::TOO_MANY_REQUESTS)
         .then(|| {
@@ -140,7 +214,11 @@ async fn post(channel: &str, url: &str, body: &Value) -> Result<()> {
         })
         .flatten()
         .map(|secs| secs.ceil() as i64);
-    let reason = reason(channel, &response.text().await.unwrap_or_default());
+    let body = read(response, MAX_ERROR_BODY).await.unwrap_or_default();
+    let mut reason = reason(channel, &String::from_utf8_lossy(&body));
+    if secrets.iter().any(|s| !s.is_empty() && reason.contains(s)) {
+        reason.clear();
+    }
     Err(Rejected {
         channel: channel.into(),
         status,
@@ -148,6 +226,22 @@ async fn post(channel: &str, url: &str, body: &Value) -> Result<()> {
         retry_after,
     }
     .into())
+}
+
+/// A response body of at most `max` bytes.
+pub(super) async fn read(mut response: Response, max: usize) -> Result<Vec<u8>> {
+    let mut body = vec![];
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| anyhow!(describe(&e.without_url())))?
+    {
+        if body.len() + chunk.len() > max {
+            bail!("the answer is too long");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// The service's own explanation. Arbitrary webhooks may echo their secret URL, so theirs is left out.
@@ -160,6 +254,8 @@ fn reason(channel: &str, body: &str) -> String {
         "slack" if body.chars().all(|c| c.is_ascii_lowercase() || c == '_') => body.to_owned(),
         "discord" => field("message"),
         "telegram" => field("description"),
+        "ntfy" => field("error"),
+        "pagerduty" => field("message"),
         _ => String::new(),
     };
     truncate(&reason, 200)
@@ -205,25 +301,31 @@ fn severity(event: &AlertEvent) -> &'static str {
     }
 }
 
-fn title(event: &AlertEvent) -> String {
-    let title = format!(
-        "[{}] {}: {} on {}",
-        severity(event),
-        event.check,
-        event.status.replace('_', " "),
-        event.host
-    );
-    title.replace(char::is_control, " ")
+pub(super) fn title(event: &AlertEvent) -> String {
+    let (check, host) = (&event.check, &event.host);
+    let what = match event.status.as_str() {
+        "summary" => return printable(&format!("Daily summary for {host}")),
+        "group" => check.clone(),
+        "forecast" => format!("{check}: likely to cause trouble soon"),
+        "anomaly" => format!("{check}: unusual value"),
+        "server_silent" => format!("{check}: server stopped reporting, noticed"),
+        status => format!("{check}: {}", status.replace('_', " ")),
+    };
+    printable(&format!("[{}] {what} on {host}", severity(event)))
 }
 
-fn body(event: &AlertEvent) -> String {
+fn printable(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
+pub(super) fn body(event: &AlertEvent) -> String {
     let mut parts = vec![event.detail.trim(), event.message.trim()];
     parts.dedup();
     parts.retain(|part| !part.is_empty());
     parts.join("\n")
 }
 
-fn plain(event: &AlertEvent) -> String {
+pub(super) fn plain(event: &AlertEvent) -> String {
     [title(event), body(event), event.time.clone()].join("\n")
 }
 
@@ -255,6 +357,86 @@ fn discord(event: &AlertEvent) -> Value {
         }],
         "allowed_mentions": { "parse": [] },
     })
+}
+
+fn ntfy_message(cfg: &Ntfy, event: &AlertEvent) -> Value {
+    let recovery = schedule::is_recovery(event);
+    let priority = match event.severity {
+        Severity::Info => 3,
+        Severity::Warning => 4,
+        Severity::Critical => 5,
+    };
+    // ntfy shows tags with these names as pictures.
+    let tag = match (event.status.as_str(), event.severity) {
+        _ if recovery => "white_check_mark",
+        ("summary", _) => "bar_chart",
+        ("approval_needed", _) => "raised_hand",
+        (_, Severity::Info) => "information_source",
+        (_, Severity::Warning) => "warning",
+        (_, Severity::Critical) => "rotating_light",
+    };
+    let body = match body(event) {
+        // ntfy replaces an empty message by "triggered".
+        body if body.is_empty() => event.time.clone(),
+        body => body,
+    };
+    json!({
+        "topic": cfg.topic,
+        "title": truncate(&title(event), 200),
+        "message": truncate_bytes(&body, 4000),
+        "priority": priority,
+        "tags": [tag],
+    })
+}
+
+/// ntfy turns messages over 4096 bytes into attachments.
+fn truncate_bytes(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max - '…'.len_utf8();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+/// What an event does to the incident of its check. Purely informational ones don't page.
+pub(super) fn pagerduty_actions(event: &AlertEvent) -> &'static [&'static str] {
+    match (event.status.as_str(), event.severity) {
+        // Opened and closed at once: a test should reach the phone, but leave nothing behind.
+        ("test", _) => &["trigger", "resolve"],
+        ("recovered" | "remediated", _) => &["resolve"],
+        ("summary" | "group", _) | (_, Severity::Info) => &[],
+        _ => &["trigger"],
+    }
+}
+
+fn pagerduty_event(routing_key: &str, action: &str, event: &AlertEvent) -> Value {
+    let mut dedup_key = format!("{}/{}", event.host, event.check);
+    if dedup_key.len() > 255 {
+        dedup_key = format!("{:x}", Sha256::digest(&dedup_key));
+    }
+    let mut message = json!({
+        "routing_key": routing_key,
+        "event_action": action,
+        "dedup_key": dedup_key,
+    });
+    if action == "trigger" {
+        message["payload"] = json!({
+            "summary": truncate(&title(event), 1000),
+            "source": event.host,
+            "severity": event.severity,
+            "timestamp": event.time,
+            "component": event.check,
+            "class": event.status,
+            "custom_details": {
+                "detail": truncate(&event.detail, 8000),
+                "message": truncate(&event.message, 8000),
+            },
+        });
+    }
+    message
 }
 
 fn telegram_message(chat_id: &str, event: &AlertEvent) -> Value {
@@ -311,6 +493,15 @@ pub(super) mod tests {
         status: &'static str,
         headers: &'static str,
     ) -> (String, Arc<Mutex<Vec<String>>>) {
+        serve_with(status, headers, |_| "SECRET".into()).await
+    }
+
+    /// Like `serve`, with an answer for each request, given as its head and body.
+    pub async fn serve_with(
+        status: &'static str,
+        headers: &'static str,
+        answer: impl Fn(&str) -> String + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/SECRET", listener.local_addr().unwrap());
         let bodies = Arc::new(Mutex::new(vec![]));
@@ -337,8 +528,10 @@ pub(super) mod tests {
                     }
                 };
                 received.lock().unwrap().push(body);
+                let text = answer(&raw);
                 let answer = format!(
-                    "HTTP/1.1 {status}\r\n{headers}content-length: 6\r\nconnection: close\r\n\r\nSECRET"
+                    "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{text}",
+                    text.len()
                 );
                 socket.write_all(answer.as_bytes()).await.unwrap();
             }
@@ -346,7 +539,11 @@ pub(super) mod tests {
         (url, bodies)
     }
 
-    fn event(detail: &str) -> AlertEvent {
+    async fn deliver(cfg: &Config, channel: &str, event: &AlertEvent) -> Result<()> {
+        super::deliver(cfg, &Apis::default(), channel, event).await
+    }
+
+    pub fn event(detail: &str) -> AlertEvent {
         AlertEvent {
             check: "root-disk".into(),
             status: "gave_up".into(),
@@ -494,5 +691,104 @@ pub(super) mod tests {
         let raw = String::from_utf8(email_message(&cfg, &event).unwrap().formatted()).unwrap();
         assert!(raw.contains("To: b@example.com, c@example.com"), "{raw}");
         assert!(!raw.contains("\nBcc:"), "{raw}");
+    }
+
+    #[test]
+    fn every_status_has_a_title() {
+        let title = |status: &str| {
+            title(&AlertEvent {
+                status: status.into(),
+                severity: Severity::Warning,
+                ..event("")
+            })
+        };
+        for (status, expected) in [
+            ("unhealthy", "[WARNING] root-disk: unhealthy on web1"),
+            (
+                "forecast",
+                "[WARNING] root-disk: likely to cause trouble soon on web1",
+            ),
+            ("anomaly", "[WARNING] root-disk: unusual value on web1"),
+            (
+                "server_silent",
+                "[WARNING] root-disk: server stopped reporting, noticed on web1",
+            ),
+            ("summary", "Daily summary for web1"),
+        ] {
+            assert_eq!(title(status), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn ntfy_keeps_its_topic_secret() {
+        let (url, bodies) = serve_with("403 Forbidden", "", |_| {
+            r#"{"error":"topic TOPIC is forbidden"}"#.into()
+        })
+        .await;
+        let mut cfg = Config::default();
+        cfg.channels.ntfy = Some(Ntfy {
+            server: url,
+            topic: "TOPIC".into(),
+            token: "tk_1".into(),
+        });
+        let err = deliver(&cfg, "ntfy", &event("é".repeat(5000).as_str()))
+            .await
+            .unwrap_err();
+        assert_eq!(format!("{err:#}"), "ntfy returned 403 Forbidden");
+        let sent: Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
+        assert_eq!(sent["topic"], "TOPIC");
+        assert_eq!(sent["priority"], 5);
+        assert_eq!(sent["tags"], json!(["rotating_light"]));
+        assert!(sent["message"].as_str().unwrap().len() <= 4000);
+    }
+
+    #[tokio::test]
+    async fn pagerduty_opens_and_closes_one_incident_per_check() {
+        let (url, bodies) = serve("202 Accepted", "").await;
+        let apis = Apis {
+            pagerduty: url,
+            ..Apis::default()
+        };
+        let mut cfg = Config::default();
+        cfg.channels.pagerduty = Some(crate::config::Pagerduty {
+            routing_key: "KEY".into(),
+        });
+        for (status, severity) in [
+            ("gave_up", Severity::Critical),
+            ("unhealthy", Severity::Info),
+            ("summary", Severity::Info),
+            ("recovered", Severity::Info),
+            ("test", Severity::Info),
+        ] {
+            let event = AlertEvent {
+                status: status.into(),
+                severity,
+                ..event("91%")
+            };
+            super::deliver(&cfg, &apis, "pagerduty", &event)
+                .await
+                .unwrap();
+        }
+        let sent: Vec<Value> = bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+        let actions: Vec<_> = sent.iter().map(|s| &s["event_action"]).collect();
+        assert_eq!(actions, ["trigger", "resolve", "trigger", "resolve"]);
+        assert!(sent.iter().all(|s| s["dedup_key"] == "web1/root-disk"));
+        assert_eq!(sent[0]["payload"]["severity"], "critical");
+        assert_eq!(sent[0]["payload"]["custom_details"]["detail"], "91%");
+        assert!(sent[1].get("payload").is_none());
+    }
+
+    #[tokio::test]
+    async fn long_answers_are_refused() {
+        let (url, _) = serve_with("200 OK", "", |_| "x".repeat(100)).await;
+        for (max, ok) in [(100, true), (99, false)] {
+            let response = http().unwrap().post(&url).body("x").send().await.unwrap();
+            assert_eq!(read(response, max).await.is_ok(), ok);
+        }
     }
 }

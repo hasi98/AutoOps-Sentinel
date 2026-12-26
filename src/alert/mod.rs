@@ -1,25 +1,33 @@
 //! Alerts: cooldown, the JSON Lines log, and delivery to channels through a persistent retry queue.
 use crate::{
     config::Config,
-    model::{AlertEvent, OutboxItem, Severity, now},
+    model::{AlertEvent, ApprovalStatus, Severity, now},
     store::Store,
 };
 use anyhow::{Context, Result};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::HashSet,
     io::Write as _,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 use tokio::task::JoinSet;
 
+mod queue;
+mod schedule;
 mod services;
-pub use services::{channels, deliver};
+mod summary;
+mod telegram;
+
+use queue::Queued;
+pub use services::channels;
 pub(crate) use services::{describe, http};
 
 const FIRST_RETRY_SECS: i64 = 10;
 const MAX_RETRY_SECS: i64 = 15 * 60;
 const GIVE_UP_SECS: i64 = 24 * 3600;
+/// From this age on, a message says when its problem happened.
+const LATE_SECS: i64 = 10 * 60;
 const STORE_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
@@ -29,6 +37,7 @@ pub struct Alerter {
     /// Channels with a delivery in progress. Each channel sends one alert at a time, in order,
     /// so a dead channel only holds up itself and no item is sent twice at once.
     busy: Arc<Mutex<HashSet<String>>>,
+    apis: Arc<services::Apis>,
 }
 
 impl Alerter {
@@ -37,6 +46,7 @@ impl Alerter {
             cfg,
             store,
             busy: Arc::default(),
+            apis: Arc::default(),
         }
     }
 
@@ -59,10 +69,7 @@ impl Alerter {
         }
 
         let event = new_event(check, severity, status, detail, message);
-        let logged = match self.cfg.log_file.as_str() {
-            "" => Ok(()),
-            path => append_line(path, &event).with_context(|| format!("write alert log {path}")),
-        };
+        let logged = self.log(&event);
         self.queue(&event)
             .and_then(|()| self.store.set_last_alert(&key))
             .context("queue alert")?;
@@ -70,18 +77,58 @@ impl Alerter {
         logged.map(|()| true)
     }
 
+    fn log(&self, event: &AlertEvent) -> Result<()> {
+        match self.cfg.log_file.as_str() {
+            "" => Ok(()),
+            path => append_line(path, event).with_context(|| format!("write alert log {path}")),
+        }
+    }
+
     fn queue(&self, event: &AlertEvent) -> Result<()> {
         // One failed insert must not keep the alert from the other channels.
         let mut result = self.store.add_alert(event).map(drop);
+        let window = self.cfg.group_alerts.as_secs().max(0);
         for channel in channels(&self.cfg) {
-            result = result.and(self.store.enqueue(channel, event));
+            if channel == "pagerduty" && services::pagerduty_actions(event).is_empty() {
+                continue;
+            }
+            let wait = if services::is_machine(channel) || event.status == "summary" {
+                0
+            } else {
+                window
+            };
+            // Looked up now: when the message goes out, a newer request may have replaced this one.
+            let approval = (channel == "telegram" && event.status == "approval_needed")
+                .then(|| self.requested_approval(&event.check))
+                .flatten();
+            result = result.and(queue::add(
+                &self.store,
+                channel,
+                event,
+                approval,
+                now() + wait,
+            ));
         }
         result
     }
 
-    /// Delivers queued alerts forever, retrying with backoff.
+    /// The approval to offer buttons for, if this Telegram chat may have them.
+    fn requested_approval(&self, check: &str) -> Option<i64> {
+        telegram::control_chat(self.cfg.channels.telegram.as_ref()?)?;
+        let open = self.store.open_approval(check).ok().flatten()?;
+        (open.status == ApprovalStatus::Pending).then_some(open.id)
+    }
+
+    /// Delivers queued alerts forever, retrying with backoff. Also sends the daily summary and
+    /// answers Telegram. Dropping the future stops all of it.
     pub async fn run(&self) {
         let mut tasks = JoinSet::new();
+        // Tasks of their own, so that nothing in them can stop deliveries.
+        let mut helpers = JoinSet::new();
+        let alerter = self.clone();
+        helpers.spawn(async move { schedule::run(&alerter).await });
+        let alerter = self.clone();
+        helpers.spawn(async move { telegram::run(&alerter).await });
         loop {
             let pause = match self.start_deliveries(&mut tasks) {
                 Ok(()) => Duration::from_secs(1),
@@ -92,13 +139,21 @@ impl Alerter {
             };
             tokio::time::sleep(pause).await;
             while tasks.try_join_next().is_some() {}
+            while let Some(ended) = helpers.try_join_next() {
+                if let Err(err) = ended {
+                    crate::error!("the daily summary or the Telegram bot stopped", "error" => err);
+                }
+            }
         }
     }
 
-    /// Tries everything that is due once, for `-once`.
+    /// Tries everything that is due once, for `-once`. There is no later to group with, so
+    /// `group_alerts` doesn't delay anything; quiet hours still do.
     pub async fn flush(&self, limit: Duration) {
         let mut tasks = JoinSet::new();
-        if let Err(err) = self.start_deliveries(&mut tasks) {
+        if let Err(err) =
+            queue::release(&self.store, now()).and_then(|()| self.start_deliveries(&mut tasks))
+        {
             crate::error!("alert queue unavailable", "error" => format!("{err:#}"));
         }
         let all = async { while tasks.join_next().await.is_some() {} };
@@ -119,10 +174,10 @@ impl Alerter {
         let started: Vec<_> = channels(&self.cfg)
             .into_iter()
             .map(|channel| {
-                let (cfg, event) = (self.cfg.clone(), event.clone());
+                let (alerter, event) = (self.clone(), event.clone());
                 (
                     channel,
-                    tokio::spawn(async move { deliver(&cfg, channel, &event).await }),
+                    tokio::spawn(async move { alerter.deliver(channel, &event).await }),
                 )
             })
             .collect();
@@ -138,13 +193,7 @@ impl Alerter {
     }
 
     fn start_deliveries(&self, tasks: &mut JoinSet<()>) -> Result<()> {
-        let due: BTreeSet<String> = self
-            .store
-            .due_deliveries()?
-            .into_iter()
-            .map(|item| item.channel)
-            .collect();
-        for channel in due {
+        for channel in queue::due_channels(&self.store, now())? {
             let Some(claim) = Claim::take(&self.busy, &channel) else {
                 continue;
             };
@@ -161,41 +210,120 @@ impl Alerter {
         Ok(())
     }
 
-    /// Sends a channel's due items, oldest first. Failed ones move to a later time, so this ends.
+    /// Sends what is due on a channel, oldest first. Everything sent, failed or held back leaves
+    /// the queue or moves to a later time, so this ends.
     async fn drain(&self, channel: &str) -> Result<()> {
-        while let Some(item) = self
-            .store
-            .due_deliveries()?
-            .into_iter()
-            .find(|item| item.channel == channel)
-        {
-            self.attempt(&item).await?;
+        loop {
+            let mut items = queue::pending(&self.store, channel)?;
+            let now = now();
+            let quiet = self
+                .cfg
+                .quiet_hours
+                .as_ref()
+                .filter(|quiet| schedule::is_quiet(quiet, now));
+            let group = self.cfg.group_alerts.as_secs() > 0 && !services::is_machine(channel);
+            let plan = queue::plan(channel, &items, now, group, |event| {
+                quiet.is_some_and(|quiet| schedule::can_wait(quiet, event))
+            });
+            for (id, until) in plan.postpone {
+                queue::postpone(&self.store, id, until)?;
+            }
+            if plan.send.is_empty() {
+                return Ok(());
+            }
+            let mut position = 0;
+            items.retain(|_| {
+                position += 1;
+                plan.send.contains(&(position - 1))
+            });
+            self.attempt(channel, &items).await?;
         }
-        Ok(())
     }
 
-    /// Errors only when the store fails.
-    async fn attempt(&self, item: &OutboxItem) -> Result<()> {
-        let (channel, check) = (&item.channel, &item.event.check);
-        if !channels(&self.cfg).contains(&channel.as_str()) {
-            crate::warning!("alert dropped, channel is no longer configured", "channel" => channel, "check" => check);
-            return self.store.delivered(item.id);
+    /// Sends the items as one message. Errors only when the store fails.
+    async fn attempt(&self, channel: &str, items: &[Queued]) -> Result<()> {
+        let ids: Vec<i64> = items.iter().map(|queued| queued.item.id).collect();
+        let events: Vec<&AlertEvent> = items.iter().map(|queued| &queued.item.event).collect();
+        if !channels(&self.cfg).contains(&channel) {
+            crate::warning!("alert dropped, channel is no longer configured", "channel" => channel, "check" => names(items.iter()));
+            return queue::remove(&self.store, &ids);
         }
-        let Err(err) = deliver(&self.cfg, channel, &item.event).await else {
-            return self.store.delivered(item.id);
+        let result = match items {
+            [
+                Queued {
+                    item,
+                    approval: Some(id),
+                },
+            ] => telegram::send_approval(self, &item.event, *id).await,
+            [Queued { item, .. }] => {
+                let event = self.with_time(channel, &item.event);
+                self.deliver(channel, &event).await
+            }
+            _ => self.deliver(channel, &queue::group(&events)).await,
+        };
+        let Err(err) = result else {
+            return queue::remove(&self.store, &ids);
         };
         let error = format!("{err:#}");
-        if age_secs(&item.event, now()) >= GIVE_UP_SECS {
-            crate::error!("alert delivery given up", "channel" => channel, "check" => check, "error" => error);
-            return self.store.delivered(item.id);
+        let now = now();
+        let (old, retry): (Vec<&Queued>, Vec<_>) = items
+            .iter()
+            .partition(|queued| self.waited_secs(&queued.item.event, now) >= GIVE_UP_SECS);
+        if !old.is_empty() {
+            crate::error!("alert delivery given up", "channel" => channel, "check" => names(old.iter().copied()), "error" => error);
+            let ids: Vec<i64> = old.iter().map(|queued| queued.item.id).collect();
+            queue::remove(&self.store, &ids)?;
         }
+        let Some(attempts) = retry.iter().map(|queued| queued.item.attempts).max() else {
+            return Ok(());
+        };
         let asked = err
             .downcast_ref::<services::Rejected>()
             .and_then(|r| r.retry_after);
-        let wait = backoff_secs(item.attempts).max(asked.unwrap_or(0).min(GIVE_UP_SECS));
-        crate::warning!("alert delivery failed", "channel" => channel, "check" => check, "error" => error, "retry_in" => format!("{wait}s"));
-        self.store.retry_delivery(item.id, now() + wait)
+        let wait = backoff_secs(attempts).max(asked.unwrap_or(0).min(queue::MAX_WAIT_SECS));
+        crate::warning!("alert delivery failed", "channel" => channel, "check" => names(retry.iter().copied()), "error" => error, "retry_in" => format!("{wait}s"));
+        let ids: Vec<i64> = retry.iter().map(|queued| queued.item.id).collect();
+        queue::retry(&self.store, &ids, now + wait)
     }
+
+    async fn deliver(&self, channel: &str, event: &AlertEvent) -> Result<()> {
+        services::deliver(&self.cfg, &self.apis, channel, event).await
+    }
+
+    /// Says when it happened if the message comes late, after quiet hours or an outage.
+    fn with_time(&self, channel: &str, event: &AlertEvent) -> AlertEvent {
+        let mut event = event.clone();
+        let late = LATE_SECS + self.cfg.group_alerts.as_secs();
+        if !services::is_machine(channel)
+            && let Some(time) = epoch(&event)
+            && now() - time > late
+        {
+            let note = format!("This happened at {}.", schedule::clock(time));
+            event.message = format!("{}\n{note}", event.message);
+        }
+        event
+    }
+
+    /// How long delivery has been possible: hours spent waiting for the end of quiet hours don't count.
+    fn waited_secs(&self, event: &AlertEvent, now: i64) -> i64 {
+        let age = age_secs(event, now);
+        match (&self.cfg.quiet_hours, epoch(event)) {
+            (Some(quiet), Some(time))
+                if age >= GIVE_UP_SECS && schedule::can_wait(quiet, event) =>
+            {
+                schedule::awake_secs(quiet, time, now, GIVE_UP_SECS)
+            }
+            _ => age,
+        }
+    }
+}
+
+/// The checks of some items, for the log.
+fn names<'a>(items: impl Iterator<Item = &'a Queued>) -> String {
+    let names: Vec<&str> = items
+        .map(|queued| queued.item.event.check.as_str())
+        .collect();
+    names.join(", ")
 }
 
 /// Marks a channel busy until dropped, also when the task is aborted or panics.
@@ -276,8 +404,13 @@ fn backoff_secs(attempts: u32) -> i64 {
 
 /// An unreadable time counts as old, or its item would be retried forever.
 fn age_secs(event: &AlertEvent, now: i64) -> i64 {
+    epoch(event).map_or(i64::MAX, |time| now - time)
+}
+
+fn epoch(event: &AlertEvent) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(&event.time)
-        .map_or(i64::MAX, |time| now - time.timestamp())
+        .ok()
+        .map(|time| time.timestamp())
 }
 
 #[cfg(test)]
@@ -404,5 +537,146 @@ mod tests {
         alerter.flush(Duration::from_secs(20)).await;
         assert_eq!(hits.lock().unwrap().len(), 2);
         assert!(alerter.store.due_deliveries().unwrap().is_empty());
+    }
+
+    fn local_minutes_from_now(minutes: i64) -> String {
+        (chrono::Local::now() + chrono::TimeDelta::minutes(minutes))
+            .format("%H:%M")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn quiet_hours_hold_what_is_not_critical() {
+        let (url, hits) = services::tests::serve("200 OK", "").await;
+        let quiet = crate::config::QuietHours {
+            start: local_minutes_from_now(-60),
+            end: local_minutes_from_now(60),
+            allow: Severity::Critical,
+        };
+        let cfg = Config {
+            webhook_url: url,
+            quiet_hours: Some(quiet),
+            ..Config::default()
+        };
+        let night = alerter(cfg.clone());
+        for (check, severity) in [("a", Severity::Warning), ("b", Severity::Critical)] {
+            night.send(check, severity, "unhealthy", "", "").unwrap();
+        }
+        assert_eq!(night.store.alerts(None, 10).unwrap().len(), 2);
+        night.flush(Duration::from_secs(20)).await;
+        assert_eq!(hits.lock().unwrap().len(), 1);
+        assert!(hits.lock().unwrap()[0].contains(r#""check":"b""#));
+
+        // Quiet hours are over, and the agent was restarted.
+        let morning = Alerter::new(
+            Arc::new(Config {
+                quiet_hours: None,
+                ..cfg
+            }),
+            night.store.clone(),
+        );
+        morning.flush(Duration::from_secs(20)).await;
+        assert_eq!(hits.lock().unwrap().len(), 2);
+        assert!(hits.lock().unwrap()[1].contains(r#""check":"a""#));
+    }
+
+    #[tokio::test]
+    async fn groups_for_people_but_not_for_programs() {
+        let (webhook_url, single) = services::tests::serve("200 OK", "").await;
+        let (slack, grouped) = services::tests::serve("200 OK", "").await;
+        let mut cfg = Config {
+            webhook_url,
+            group_alerts: GoDuration::secs(600),
+            ..Config::default()
+        };
+        cfg.channels.slack = Some(crate::config::Hook { url: slack });
+        let alerter = alerter(cfg);
+        for check in ["a", "b", "c"] {
+            alerter
+                .send(check, Severity::Critical, "unhealthy", "", "")
+                .unwrap();
+        }
+        let due = queue::due_channels(&alerter.store, now()).unwrap();
+        assert_eq!(due.into_iter().collect::<Vec<_>>(), ["webhook"]);
+        alerter.flush(Duration::from_secs(20)).await;
+        assert_eq!(single.lock().unwrap().len(), 3);
+        assert_eq!(grouped.lock().unwrap().len(), 1);
+        assert!(grouped.lock().unwrap()[0].contains("3 alerts on"));
+        assert!(queue::pending(&alerter.store, "slack").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_group_is_kept_whole_and_old_items_are_given_up() {
+        let mut cfg = Config {
+            group_alerts: GoDuration::secs(1),
+            ..Config::default()
+        };
+        cfg.channels.slack = Some(crate::config::Hook {
+            url: "http://127.0.0.1:1".into(),
+        });
+        let alerter = alerter(cfg);
+        for check in ["old", "a", "b"] {
+            let mut event = new_event(check, Severity::Critical, "unhealthy", "", "");
+            if check == "old" {
+                event.time = "2026-01-01T00:00:00Z".into();
+            }
+            alerter.queue(&event).unwrap();
+        }
+        alerter.flush(Duration::from_secs(20)).await;
+        let left = queue::pending(&alerter.store, "slack").unwrap();
+        let checks: Vec<_> = left.iter().map(|q| q.item.event.check.as_str()).collect();
+        assert_eq!(checks, ["a", "b"]);
+        assert!(left.iter().all(|q| q.item.attempts == 1));
+        assert_eq!(left[0].item.next_try_at, left[1].item.next_try_at);
+    }
+
+    #[test]
+    fn late_messages_say_when_it_happened() {
+        let alerter = alerter(Config::default());
+        let mut event = new_event("a", Severity::Info, "recovered", "", "m");
+        assert_eq!(alerter.with_time("slack", &event), event);
+        event.time = "2026-01-01T00:00:00Z".into();
+        assert!(
+            alerter
+                .with_time("slack", &event)
+                .message
+                .starts_with("m\nThis happened at ")
+        );
+        assert_eq!(alerter.with_time("webhook", &event), event);
+    }
+
+    #[tokio::test]
+    async fn dropping_run_stops_everything() {
+        let mut cfg = Config {
+            summary: Some(crate::config::Summary {
+                time: "08:00".into(),
+            }),
+            ..Config::default()
+        };
+        cfg.channels.telegram = Some(crate::config::Telegram {
+            bot_token: "1:SECRET".into(),
+            chat_id: "42".into(),
+            buttons: true,
+            allowed_users: vec![],
+        });
+        let mut alerter = alerter(cfg);
+        alerter.apis = Arc::new(services::Apis {
+            telegram: "http://127.0.0.1:1".into(),
+            ..Default::default()
+        });
+        let watch = Arc::downgrade(&alerter.busy);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), alerter.run())
+                .await
+                .is_err()
+        );
+        drop(alerter);
+        for _ in 0..100 {
+            if watch.strong_count() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("a task is still running");
     }
 }
