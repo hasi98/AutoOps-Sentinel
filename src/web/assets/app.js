@@ -216,6 +216,8 @@ function explain(c, levels, config) {
       return ['Healthy for ', time(c.since, 'for'), '.'];
     case 'failing': {
       const limit = config?.fail_threshold;
+      // The count stays at 0 while a check it depends on is failing.
+      if (!c.consecutive_failures) return ['Fixes and alerts wait for the other check.'];
       return [`Failed ${plural(c.consecutive_failures, 'time')} in a row. `,
         limit ? `Nothing is done until it fails ${plural(limit, 'time')} in a row.` : 'It must keep failing before anything is done.'];
     }
@@ -752,8 +754,7 @@ function viewOverview() {
       h('p', null, 'The agent is running, but it has nothing to watch. Checks are added in the config file on the server:'),
       h('ol', { class: 'steps' },
         h('li', null, 'Open ', h('code', null, 'sudo nano /etc/autoops-sentinel/config.json'), ' and add a check, for example for disk space.'),
-        h('li', null, 'Restart the agent: ', h('code', null, 'sudo systemctl restart autoops-sentinel')),
-        h('li', null, 'Come back here. New checks show up on their own.')),
+        h('li', null, 'Save the file and come back here. New checks show up on their own.')),
       h('pre', { tabindex: '0', 'aria-label': 'Example check' }, '"disk_checks": [\n  { "name": "root-disk", "path": "/", "max_used_percent": 90 }\n]')];
   }
   const rank = c => ATTENTION.indexOf(c.phase) * 3 + ['critical', 'warning', 'info'].indexOf(c.severity);
@@ -879,7 +880,7 @@ function viewCheck() {
       ((state.overview.ai_enabled && isAdmin()) || data.diagnoses.length > 0) && section('AI diagnosis', 'ai', viewDiagnoses(c, data.diagnoses, broken)),
       section('Recent fixes', 'fixes',
         data.audit.length ? [auditList(data.audit, false), h('p', null, h('a', { href: `#/activity/fixes?check=${enc(c.name)}` }, 'See all fixes for this check'))] : h('p', { class: 'muted' }, 'No fix has been needed.')),
-      section('Settings of this check', 'config', facts(configRows(data.config, c.kind)), h('p', { class: 'muted' }, 'To change these, edit the config file on the server and restart the agent.')),
+      section('Settings of this check', 'config', facts(configRows(data.config, c.kind)), h('p', { class: 'muted' }, 'To change these, edit the config file on the server. The agent picks up the change by itself.')),
     ],
   ];
 }
@@ -1257,7 +1258,7 @@ function serverItem(v) {
     h('div', { class: 'line' }, h('h3', null, v.name), badge(v.online ? ['Online', 'ok'] : v.last_seen ? ['Silent', 'bad'] : ['No report yet', 'wait']),
       h('span', { class: 'muted' }, [v.host && v.host !== v.name && v.host, v.version && `version ${v.version}`].filter(Boolean).join(', ')),
       v.last_seen > 0 && h('span', { class: 'muted when' }, 'Last report ', time(v.last_seen))),
-    !v.last_seen && h('p', { class: 'muted' }, 'It shows up here after its config file has the hub address and token, and the agent there is restarted.'),
+    !v.last_seen && h('p', { class: 'muted' }, 'It shows up here after its config file has the hub address and token.'),
     v.last_seen > 0 && !v.online && h('p', null, 'It stopped reporting. The server, its network or its agent may be down. What you see below is its last report.'),
     counts.length > 0 && h('ul', { class: 'counts', 'aria-label': `Checks on ${v.name} by state` }, counts.map(([n, label, tone]) => h('li', { key: label }, badge([`${n} ${label.toLowerCase()}`, tone])))),
     problems.length > 0 && h('ul', { class: 'attention', 'aria-label': `Problems on ${v.name}` }, problems.map((c, i) => h('li', { key: `${i}-${c.name}` },
@@ -1306,7 +1307,7 @@ function newToken({ name, token }) {
       h('li', null, `On ${name}, open the config file: `, h('code', null, 'sudo nano /etc/autoops-sentinel/config.json')),
       h('li', null, 'Add this next to the other settings, with a comma between them:', h('pre', { id: 'hub-settings', tabindex: '0', 'aria-label': 'Settings to copy' }, text),
         local ? h('p', null, 'Replace ', h('code', null, url), ` with the address ${name} uses to reach this dashboard.`) : h('p', { class: 'muted' }, `Check that ${name} can reach this address.`)),
-      h('li', null, 'Restart the agent there: ', h('code', null, 'sudo systemctl restart autoops-sentinel'))),
+      h('li', null, 'Save the file. The agent there picks up the change by itself.')),
     h('div', { class: 'row' },
       button('Copy settings', () => act('copy', 'Copying…', () => copyText($('#hub-settings')), 'Copied.'), { key: 'copy', cls: 'primary', id: 'copy' }),
       button('Done, hide the token', () => { delete state.page.added; delete state.acts.copy; render(); $('#main').focus({ preventScroll: true }); }, { id: 'hide-token' })),
@@ -1343,7 +1344,7 @@ function addServerForm() {
 function viewServers() {
   const { data, missing, added } = state.page;
   if (missing || !state.overview.hub) {
-    return [h('h1', null, 'Servers'), h('p', null, 'This dashboard shows only its own server. To show others here too, set ', h('code', null, 'web.hub'), ' to ', h('code', null, 'true'), ' in the config file and restart the agent.')];
+    return [h('h1', null, 'Servers'), h('p', null, 'This dashboard shows only its own server. To show others here too, set ', h('code', null, 'web.hub'), ' to ', h('code', null, 'true'), ' in the config file.')];
   }
   const silent = data?.filter(v => v.last_seen && !v.online).length;
   const troubled = data?.filter(v => v.online && v.checks.some(c => ATTENTION.includes(c.phase))).length;
@@ -1504,7 +1505,7 @@ function viewSettings() {
     isAdmin() && section('Accounts', 'accounts', viewAccounts()),
     state.me.name && section('Your password', 'password', passwordForm(state.me.name, true)),
     section('Config file', 'raw',
-      h('p', null, 'The dashboard cannot change these, because the agent runs as root. Edit the config file on the server and restart the agent. Passwords and tokens are left out here.'),
+      h('p', null, 'The dashboard cannot change these, because the agent runs as root. Edit the config file on the server, and the agent picks up the change by itself. Passwords and tokens are left out here.'),
       h('details', { class: 'plain' }, h('summary', null, 'Show the full config'), h('pre', { tabindex: '0', 'aria-label': 'Config' }, JSON.stringify(config, null, 2)))),
     section('Session', 'session',
       h('p', null, state.me.name ? `You are signed in as ${state.me.name}, ${isAdmin() ? 'an admin' : 'a viewer'}.` : 'You are signed in with the access token, which can do everything.'),

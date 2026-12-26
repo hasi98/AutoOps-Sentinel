@@ -4,9 +4,12 @@ A self-healing monitoring agent for Linux, written in Rust. One program checks y
 
 ## What it does
 
-- **Checks:** disk space, memory, load, systemd services, websites, TCP ports, TLS certificate expiry, processes, Docker or Podman containers, disk health (S.M.A.R.T.), missed cron jobs, and any script of your own.
-- **Fixes safely:** retry limits with growing waits, step-by-step escalation, human approval for risky steps, maintenance windows, and a log of every fix.
-- **Alerts:** Slack, Discord, Telegram, email, webhook and a local log file. Failed deliveries are retried, and you hear when a problem recovers.
+- **Checks:** disk space, memory, load, systemd services, websites, TCP ports, TLS certificate expiry, processes, Docker or Podman containers, disk health (S.M.A.R.T.), missed cron jobs, CPU, swap, inodes, network traffic, temperature, NVIDIA GPUs, ping, DNS, databases, log errors, failed SSH sign-ins, changed files, and any script of your own.
+- **Fixes safely:** retry limits with growing waits, step-by-step escalation, human approval for risky steps, maintenance windows, a log of every fix, and "fix the database before the app" ordering.
+- **Alerts:** Telegram (with Approve and Reject buttons), Slack, Discord, email, ntfy, PagerDuty, webhook and a local log file. Quiet hours, grouping and a daily summary keep them bearable.
+- **Warns early:** when a disk will be full in a few days, or a value is far from its usual range.
+- **Several servers:** one dashboard can show the others and alert when one goes silent.
+- **Shares:** accounts that can act or only look, a public status page, and Prometheus metrics.
 - **Explains:** optional AI diagnosis of a failing check. It only suggests; it never runs anything.
 
 ## Build
@@ -67,6 +70,7 @@ The dashboard can approve commands that run as root. It uses plain HTTP, so don'
 | `test-alerts` | Sends a test to every alert channel |
 | `check-config` | Finds mistakes in the config |
 | `token` | Prints the dashboard sign-in token |
+| `user`, `server` | Manages dashboard accounts, and servers that report here |
 
 ## Settings for each check
 
@@ -81,13 +85,61 @@ The dashboard can approve commands that run as root. It uses plain HTTP, so don'
 | `severity` | critical | `info`, `warning` or `critical` |
 | `alert_on_remediate` | false | Also alert when a fix works |
 
+| `depends_on` | none | Names of other checks. While one of them fails, this check waits: no fixes, no alerts |
+| `anomaly` | false | Also alert when the value is far from its usual range (needs a day of history) |
+
+Disk checks also take `forecast_days`: with `"forecast_days": 3` you hear when the disk will be full within three days at its recent growth.
+
+The agent notices when you save the config file and starts using it, without a restart. If the file has a mistake, it says so in its log and goes on with the old settings.
+
 Built-in actions are `disk_cleanup`, `restart_service`, `restart_container` and `rotate_logs`.
 
 A fix that starts a background program must redirect that program's output, or the fix counts as still running until `command_timeout`, when it and everything it started is stopped.
 
 **Missed jobs:** add a `heartbeat_checks` entry with a long random token, then have the job call the dashboard address when it finishes: `curl -fsS http://127.0.0.1:8080/ping/<token>`. This needs the dashboard turned on.
 
+**Logs and failed sign-ins:** these checks count matches within a time (`within`, 5 minutes by default), so they stay unhealthy until the old matches are out of that time, even after a fix that worked. They suit alerts better than fixes.
+
+**Changed files:** a file check remembers the content it first saw. After a change you expected, accept it with `sudo autoops-sentinel reset <check>`.
+
+**Databases:** the check connects as a made-up user, so it needs no password; the refused sign-in may show up in the database's log. If fail2ban watches that log, exempt the agent's address. For MySQL or MariaDB on another machine, use this check and not a `tcp_checks` entry: connections that hang up early can make MySQL block the agent's machine.
+
 **AI diagnosis:** set `"ai": {"enabled": true}` and put `ANTHROPIC_API_KEY=...` in `/etc/autoops-sentinel/env`. It sends the check's details and recent logs to the Claude API. Obvious secrets are removed first, but logs can still hold private data.
+
+## Alerts
+
+Set these up under `channels`; [configs/full-example.json](configs/full-example.json) shows each one.
+
+**Telegram:** in a private chat with your bot, approval requests have Approve and Reject buttons, and the bot answers `/status`, `/approvals`, `/pause 1h`, `/resume` and `/run <check>`. In a group this works only for the Telegram user ids in `allowed_users`, because approving runs commands as root. Set `"buttons": false` to turn it off. Give each server its own bot.
+
+**ntfy:** anyone who knows the topic can read your alerts, so pick a long random one.
+
+| Setting | Meaning |
+|---|---|
+| `"quiet_hours": {"start": "22:00", "end": "07:00"}` | Only critical alerts are sent at night; the rest wait until morning. `allow` changes the limit |
+| `"group_alerts": "30s"` | Alerts within 30 seconds of each other become one message |
+| `"summary": {"time": "08:00"}` | One message a day about how things are |
+| `"watchdog": {"url": "https://hc-ping.com/..."}` | Calls an outside service such as healthchecks.io every minute. If this whole server dies, the calls stop and that service tells you |
+
+## Accounts, status page and metrics
+
+Add accounts with `sudo autoops-sentinel user add <name>`, or `user add <name> viewer` for someone who may only look. The sign-in token keeps working.
+
+```json
+"web": {
+  "enabled": true, "listen": "127.0.0.1:8080",
+  "metrics": true,
+  "status_page": { "enabled": true, "title": "My services", "checks": ["website"] }
+}
+```
+
+The status page is at `/status`. It needs no sign-in and shows only the names you list and whether they work. Prometheus reads `/metrics` with the sign-in token as its bearer token.
+
+## Several servers
+
+On the server that will show the others (the hub), set `"hub": true` under `web`, then run `sudo autoops-sentinel server add <name>`. It prints the settings to put on the other server. The hub alerts when a server stops reporting. It can only look: it can't approve or run anything elsewhere.
+
+The other servers must be able to reach the hub's dashboard, so put it behind an HTTPS proxy or on a private network.
 
 ## Coming from the Go version
 

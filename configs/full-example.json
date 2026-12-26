@@ -3,7 +3,10 @@
   "command_timeout": "60s",
   "alert_cooldown": "10m",
   "log_file": "/var/log/autoops-sentinel/alerts.jsonl",
-  "web": { "enabled": true, "listen": "127.0.0.1:8080" },
+  "web": {
+    "enabled": true, "listen": "127.0.0.1:8080", "metrics": true, "hub": false,
+    "status_page": { "enabled": false, "title": "My services", "checks": ["website"] }
+  },
   "ai": { "enabled": false, "auto": false },
   "channels": {
     "slack": { "url": "https://hooks.slack.com/services/CHANGE/ME" },
@@ -13,19 +16,25 @@
       "smtp_host": "smtp.example.com", "smtp_port": 587,
       "username": "alerts@example.com", "password": "CHANGE-ME",
       "from": "alerts@example.com", "to": ["you@example.com"]
-    }
+    },
+    "ntfy": { "server": "https://ntfy.sh", "topic": "CHANGE-ME-to-a-long-random-value" },
+    "pagerduty": { "routing_key": "CHANGE-ME" }
   },
+  "quiet_hours": { "start": "22:00", "end": "07:00", "allow": "critical" },
+  "group_alerts": "30s",
+  "summary": { "time": "08:00" },
+  "watchdog": { "url": "https://hc-ping.com/CHANGE-ME", "interval": "1m" },
   "maintenance": [
     { "name": "Sunday updates", "days": ["sun"], "start": "02:00", "end": "04:00" }
   ],
   "disk_checks": [
     {
-      "name": "root-disk", "path": "/", "max_used_percent": 90, "severity": "warning", "fail_threshold": 2,
+      "name": "root-disk", "path": "/", "max_used_percent": 90, "severity": "warning", "fail_threshold": 2, "forecast_days": 3,
       "remediation": [{ "action": "disk_cleanup", "journal_days": 7 }, { "action": "rotate_logs" }]
     }
   ],
   "memory_checks": [{ "name": "memory-available", "min_available_mb": 128, "fail_threshold": 3 }],
-  "load_checks": [{ "name": "load-average", "max_load_1": 8, "fail_threshold": 5, "severity": "warning" }],
+  "load_checks": [{ "name": "load-average", "max_load_1": 8, "fail_threshold": 5, "severity": "warning", "anomaly": true }],
   "systemd_checks": [
     {
       "name": "nginx-service", "service": "nginx.service", "max_attempts": 3, "backoff": "30s",
@@ -33,7 +42,7 @@
       "escalation": [{ "steps": ["systemctl reboot"], "attempts": 1, "approval": true }]
     }
   ],
-  "http_checks": [{ "name": "website", "url": "https://example.com/", "contains": "Example", "fail_threshold": 2 }],
+  "http_checks": [{ "name": "website", "url": "https://example.com/", "contains": "Example", "fail_threshold": 2, "depends_on": ["app-database"] }],
   "tcp_checks": [{ "name": "ssh-port", "host": "127.0.0.1", "port": 22 }],
   "tls_checks": [{ "name": "website-certificate", "host": "example.com", "min_days_left": 14, "severity": "warning" }],
   "process_checks": [{ "name": "cron-process", "process": "cron" }],
@@ -42,5 +51,17 @@
   ],
   "smart_checks": [{ "name": "disk-health", "device": "/dev/sda" }],
   "heartbeat_checks": [{ "name": "nightly-backup", "token": "change-me-to-a-long-random-value", "period": "24h", "grace": "1h" }],
-  "command_checks": [{ "name": "reboot-needed", "command": "test ! -e /var/run/reboot-required", "severity": "info" }]
+  "command_checks": [{ "name": "reboot-needed", "command": "test ! -e /var/run/reboot-required", "severity": "info" }],
+  "cpu_checks": [{ "name": "cpu", "max_used_percent": 95, "fail_threshold": 10, "severity": "warning" }],
+  "swap_checks": [{ "name": "swap", "max_used_percent": 80, "severity": "warning" }],
+  "inode_checks": [{ "name": "root-inodes", "path": "/", "max_used_percent": 90 }],
+  "network_checks": [{ "name": "network-traffic", "interface": "eth0", "max_tx_mbps": 500, "severity": "warning" }],
+  "temperature_checks": [{ "name": "temperature", "max_celsius": 85 }],
+  "gpu_checks": [{ "name": "gpu", "max_celsius": 85, "max_memory_percent": 95 }],
+  "ping_checks": [{ "name": "router", "host": "192.0.2.1", "max_ms": 200, "fail_threshold": 3 }],
+  "dns_checks": [{ "name": "website-name", "host": "example.com" }],
+  "database_checks": [{ "name": "app-database", "engine": "postgres" }],
+  "log_checks": [{ "name": "app-errors", "service": "nginx.service", "pattern": "(?i)error", "max_matches": 5, "within": "5m" }],
+  "login_checks": [{ "name": "failed-logins", "max_failures": 50, "within": "10m", "severity": "warning" }],
+  "file_checks": [{ "name": "user-list", "path": "/etc/passwd", "severity": "warning" }]
 }
