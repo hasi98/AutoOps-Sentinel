@@ -38,7 +38,7 @@ pub async fn run(name: &str, kind: &Kind, store: &Store, timeout: Duration) -> O
         Kind::Database(c) => probes::database(c).await,
         Kind::Log(c) => watch::log(name, c, store, timeout).await,
         Kind::Login(c) => watch::login(c, timeout).await,
-        Kind::File(c) => watch::file(name, c, store).await,
+        Kind::File(c) => watch::file(name, c, store, timeout).await,
     }
 }
 

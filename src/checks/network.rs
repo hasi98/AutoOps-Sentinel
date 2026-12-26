@@ -114,18 +114,18 @@ fn root_cause(error: &dyn Error) -> String {
     cause.to_string()
 }
 
-fn millis(begin: Instant) -> f64 {
+pub(super) fn millis(begin: Instant) -> f64 {
     begin.elapsed().as_secs_f64() * 1000.0
 }
 
 /// IPv6 addresses may be written with or without brackets.
-fn bare_host(host: &str) -> &str {
+pub(super) fn bare_host(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host)
 }
 
-fn address(host: &str, port: u16) -> String {
+pub(super) fn address(host: &str, port: u16) -> String {
     if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
