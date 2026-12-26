@@ -37,7 +37,14 @@ jobs:
             ~/.cargo/registry
             target
           key: test-${{ hashFiles('Cargo.lock') }}
-      - run: cargo test --locked
+      - name: Test
+        shell: bash # with pipefail
+        run: cargo test --locked --no-fail-fast 2>&1 | tee test.log
+      - name: Show failures as an annotation, which needs no sign-in
+        if: failure()
+        run: |
+          details=$(grep -E -A6 'panicked at|^error' test.log | cut -c1-400 | head -80 || true)
+          echo "::error title=Tests::${details//$'\n'/%0A}"
 
   build:
     runs-on: ubuntu-24.04
