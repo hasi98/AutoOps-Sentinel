@@ -145,6 +145,18 @@ server_history() { api "$base/api/server/history?hours=1" | jq -e 'length > 0 an
 for _ in 1 2; do server_history >/dev/null 2>&1 || sleep 15; done
 wait_for "server history has samples" server_history
 
+# What the agent costs with the server page closed and open. Reported, not judged: machines differ.
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+  ticks() { awk '{ print $14 + $15 + $16 + $17 }' "/proc/$agent/stat"; }
+  ram() { awk '/^VmRSS/ { print int($2 / 1024) " MB" }' "/proc/$agent/status"; }
+  cost() { awk -v a="$1" -v b="$(ticks)" -v hz="$(getconf CLK_TCK)" -v s="$2" 'BEGIN { printf "%.2f%% of a core", (b - a) / hz / s * 100 }'; }
+  sleep 65 # What the page keeps in memory is dropped after a minute.
+  before=$(ticks); closed_ram=$(ram); sleep 20; closed=$(cost "$before" 20)
+  before=$(ticks); for _ in 1 2 3 4 5 6; do api "$base/api/server" >/dev/null; sleep 5; done
+  opened=$(cost "$before" 30)
+  echo "::notice title=Cost of the server page::closed: $closed_ram, $closed; open: $(ram), $opened; services: $(jq '.services | length' "$work/server.json")"
+fi
+
 rm "$work/db"
 wait_for "database failure is noticed" is database unhealthy
 sleep 4
