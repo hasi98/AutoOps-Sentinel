@@ -30,7 +30,7 @@ Errors are `{"error": "message"}` with a 4xx or 5xx status.
 `CheckView` is `CheckState` plus `maintenance` (reason text or null), `has_fix` (bool) and `uptime_24h` (0-100 or null).
 
 - `samples` is thinned to 500 points, and each point prefers a failure from its time slice. Don't count failures from it; use `uptime_24h`.
-- `level` counts from 0. An audit entry with an empty `check` covers every check.
+- `level` counts from 0. An audit entry with an empty `check` covers every check, or none when it is about users or servers.
 - `metric` units depend on the kind: percent (disk), MB (memory), milliseconds (http, tcp), days left (tls), count (process), degrees Celsius (smart, temperature, gpu), seconds since the last ping (heartbeat), percent (cpu, swap, inode), megabits per second (network, the busier direction), milliseconds (ping, dns, database), matches (log), failures (login). File checks have none.
 - `/api/settings` leaves out known secrets (webhook URLs, tokens, passwords), but shows check URLs and commands as written. Don't put passwords in them.
 
@@ -45,11 +45,10 @@ Errors are `{"error": "message"}` with a 4xx or 5xx status.
 | `POST /api/maintenance` | `{"reason", "checks": [names], "minutes", "starts_at"?}` | the `Maintenance`; no checks means all; the reason must be 1-200 characters |
 | `DELETE /api/maintenance/{id}` | | 204 |
 | `POST /api/alerts/test` | none | `[{channel, error}]` |
-
 | `POST /api/users` | `{"name", "password", "role"}` | 201 and the `User`; 409 if the name is taken; admins only |
 | `DELETE /api/users/{name}` | | 204; admins only |
 | `POST /api/users/{name}/password` | `{"password"}` | 204; admins, or the user themself. Ends that user's other sessions |
-| `POST /api/servers` | `{"name"}` | 201 `{name, token}`; the token is shown only once |
+| `POST /api/servers` | `{"name"}` | 201 `{name, token}`; the token is shown only once; 409 if the name is taken |
 | `DELETE /api/servers/{name}` | | 204 |
 
 `actor` in audit entries is `agent`, `web` (the token), `web:<account>`, `cli`, or `telegram:<name>`.
@@ -62,6 +61,6 @@ Errors are `{"error": "message"}` with a 4xx or 5xx status.
 
 - `POST /api/hub/report` with `Authorization: Bearer <server token>` and a `Report` body returns 204. Only when `web.hub` is on. A server token gives access to nothing else.
 - `GET /metrics` serves Prometheus text to signed-in clients, when `web.metrics` is on.
-- `GET /status` is a public HTML page, and `GET /status.json` returns `{title, ok, updated, checks: [{name, state, uptime_24h}]}` with `state` one of `up`, `down`, `maintenance`, `unknown`. Both exist only when `web.status_page.enabled` is on, need no sign-in, and never show details, hosts or errors.
+- `GET /status` is a public HTML page, and `GET /status.json` returns `{title, ok, updated, checks: [{name, state, uptime_24h}]}` with `state` one of `up`, `down`, `maintenance`, `unknown`. `ok` is true when none is `down` or `unknown`. Both exist only when `web.status_page.enabled` is on, need no sign-in, and never show details, hosts or errors.
 
 Commands and checks cannot be edited here: the agent runs as root, so they change only through the config file.
