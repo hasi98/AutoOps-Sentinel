@@ -396,7 +396,7 @@ pub enum DatabaseEngine {
     Mysql,
     Redis,
 }
-/// Healthy when the server answers in its own protocol. Never signs in, so it needs no password.
+/// Healthy when the server answers in its own protocol. Needs no account: any sign-in it starts is refused.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Database {
     pub engine: DatabaseEngine,
