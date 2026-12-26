@@ -16,7 +16,7 @@ use tokio::sync::oneshot::{self, error::TryRecvError};
 
 /// Runs blocking work in its own thread, so a hung mount cannot stall the agent or its shutdown.
 /// While a check's earlier thread is still stuck, later runs wait on it instead of adding another.
-async fn blocking(
+pub(super) async fn blocking(
     name: &str,
     timeout: Duration,
     work: impl FnOnce() -> Outcome + Send + 'static,

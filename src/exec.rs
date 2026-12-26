@@ -46,12 +46,22 @@ pub async fn shell(script: &str, timeout: Duration) -> Output {
 
 /// Runs a program without a shell. Dropping the future also kills the process group.
 pub async fn run(program: &str, args: &[&str], timeout: Duration) -> Output {
+    run_capped(program, args, MAX_OUTPUT, timeout).await
+}
+
+/// Like `run`, but keeps up to `max_output` bytes of output.
+pub async fn run_capped(
+    program: &str,
+    args: &[&str],
+    max_output: usize,
+    timeout: Duration,
+) -> Output {
     let timed_out = || format!("timed out after {timeout:?}");
     if timeout.is_zero() {
         return Output::failed(timed_out());
     }
 
-    let tail = Arc::new(Mutex::new(Tail::default()));
+    let tail = Arc::new(Mutex::new(Tail::new(max_output)));
     let started = start(program, args, tail.clone());
     let (mut child, eof) = match started {
         Ok(started) => started,
@@ -140,24 +150,32 @@ fn lock(tail: &Mutex<Tail>) -> std::sync::MutexGuard<'_, Tail> {
     tail.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[derive(Default)]
 struct Tail {
     bytes: Vec<u8>,
+    max: usize,
     done: bool,
 }
 
 impl Tail {
+    fn new(max: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            max,
+            done: false,
+        }
+    }
+
     fn push(&mut self, chunk: &[u8]) {
         self.bytes.extend_from_slice(chunk);
-        if self.bytes.len() > 2 * MAX_OUTPUT {
+        if self.bytes.len() > 2 * self.max {
             // The extra bytes keep a character cut here outside the part that is returned.
-            self.bytes.drain(..self.bytes.len() - MAX_OUTPUT - 4);
+            self.bytes.drain(..self.bytes.len() - self.max - 4);
         }
     }
 
     fn text(&self) -> String {
         let text = String::from_utf8_lossy(&self.bytes);
-        let mut from = text.len().saturating_sub(MAX_OUTPUT);
+        let mut from = text.len().saturating_sub(self.max);
         while !text.is_char_boundary(from) {
             from += 1;
         }
@@ -207,7 +225,7 @@ mod tests {
 
     #[test]
     fn tail_keeps_the_end_on_a_char_boundary() {
-        let mut tail = Tail::default();
+        let mut tail = Tail::new(MAX_OUTPUT);
         for _ in 0..40_000 {
             tail.push("aé€".as_bytes());
         }
