@@ -162,6 +162,19 @@ wait_for "changed config is loaded without a restart" grep -q "config reloaded" 
 server_online() { api "$base/api/servers" | jq -e '.[0].online and (.[0].checks | length > 10)'; }
 wait_for "server reports to the hub" server_online
 kill -0 "$agent" || fail "agent ended during the reload"
+
+"$bin" add file /etc/hostname --name added-file -config "$work/config.json" >/dev/null
+wait_for "added check is running" is added-file healthy
+"$bin" remove added-file -config "$work/config.json" >/dev/null
+[ "$(state added-file || true)" = "" ] || fail "removed check is still there"
+pass "checks are added and removed by command"
+"$bin" discover --json -config "$work/config.json" | jq -e 'length > 0 and all(.[]; .id and .adds)' >/dev/null || fail "discover"
+pass "discover suggests checks"
+{ printf '`'; cat "$work/config.json"; } >"$work/stray.json"
+if "$bin" check-config -config "$work/stray.json" 2>"$work/stray.txt"; then fail "stray character was accepted"; fi
+grep -q "stray" "$work/stray.txt" || fail "stray character is not explained"
+pass "a stray character is explained"
+
 echo '{ broken' >"$work/config.json"
 wait_for "broken config is refused" grep -q "changed config is not valid" "$work/agent.log"
 api "$base/api/overview" >/dev/null || fail "agent stopped on a broken config"

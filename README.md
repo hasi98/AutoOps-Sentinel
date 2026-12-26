@@ -24,17 +24,33 @@ GitHub Actions also builds a Linux x86-64 program with no library dependencies. 
 
 ## Install
 
+You need a Linux server with systemd. Once a release has been published:
+
 ```sh
-sudo install -m 0755 target/release/autoops-sentinel /usr/local/bin/autoops-sentinel
-sudo mkdir -p /etc/autoops-sentinel
-sudo install -m 0600 configs/example.json /etc/autoops-sentinel/config.json
-sudo install -m 0644 packaging/autoops-sentinel.service /etc/systemd/system/autoops-sentinel.service
-sudo autoops-sentinel check-config
-sudo systemctl daemon-reload
-sudo systemctl enable --now autoops-sentinel.service
+curl -fsSL https://raw.githubusercontent.com/hasi98/AutoOps-Sentinel/main/scripts/install.sh | sudo sh
 ```
 
-Edit `/etc/autoops-sentinel/config.json` for your server first. [configs/full-example.json](configs/full-example.json) shows every kind of check and alert.
+Or, with a program you built or downloaded yourself:
+
+```sh
+sudo ./autoops-sentinel install
+```
+
+Either way, it copies the program to `/usr/local/bin`, makes a starting config that watches the basics, and starts the service now and at every boot. Running it again never overwrites your config.
+
+`sudo autoops-sentinel update` gets the newest release, and goes back to the old version if the new one doesn't stay up. `sudo autoops-sentinel uninstall` removes the program and keeps your config and history. Downloads are compared with a published checksum. That catches damaged files, but it can't protect you if someone takes over the project's GitHub account.
+
+## Choose what to watch
+
+```sh
+sudo autoops-sentinel discover                    # lists what could be watched
+sudo autoops-sentinel discover add service:nginx  # adds one, or: discover add all
+sudo autoops-sentinel add website https://example.com
+sudo autoops-sentinel remove example.com
+sudo autoops-sentinel channel telegram            # sets up alerts, step by step
+```
+
+These commands never save a broken config, and keep a backup of the one before. `add help` lists every kind of check. You can also edit `/etc/autoops-sentinel/config.json` yourself; [configs/full-example.json](configs/full-example.json) shows every setting.
 
 To see what it would do without running any fix:
 
@@ -70,6 +86,7 @@ The dashboard can approve commands that run as root. It uses plain HTTP, so don'
 | `test-alerts` | Sends a test to every alert channel |
 | `check-config` | Finds mistakes in the config |
 | `token` | Prints the dashboard sign-in token |
+| `discover`, `add`, `remove`, `set`, `channel` | Changes what is watched and where alerts go |
 | `user`, `server` | Manages dashboard accounts, and servers that report here |
 
 ## Settings for each check
@@ -152,4 +169,4 @@ Old config files and flags still work. What changed:
 
 ## Development
 
-`cargo test` runs the tests. `sudo scripts/e2e.sh <binary>` breaks a throwaway service on a real Linux machine and checks that the agent repairs it. The web API is described in [docs/api.md](docs/api.md).
+`cargo test` runs the tests. `sudo scripts/e2e.sh <binary>` breaks a throwaway service on a real Linux machine and checks that the agent repairs it; `scripts/e2e-install.sh` tests a real install, so use it only on a throwaway machine. The web API is described in [docs/api.md](docs/api.md).

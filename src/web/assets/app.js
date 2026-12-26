@@ -751,11 +751,11 @@ function viewOverview() {
   const { checks } = state.overview;
   if (!checks.length) {
     return [h('h1', null, 'No checks yet'),
-      h('p', null, 'The agent is running, but it has nothing to watch. Checks are added in the config file on the server:'),
+      h('p', null, 'The agent is running, but it has nothing to watch. On the server:'),
       h('ol', { class: 'steps' },
-        h('li', null, 'Open ', h('code', null, 'sudo nano /etc/autoops-sentinel/config.json'), ' and add a check, for example for disk space.'),
-        h('li', null, 'Save the file and come back here. New checks show up on their own.')),
-      h('pre', { tabindex: '0', 'aria-label': 'Example check' }, '"disk_checks": [\n  { "name": "root-disk", "path": "/", "max_used_percent": 90 }\n]')];
+        h('li', null, 'Run ', h('code', null, 'sudo autoops-sentinel discover'), ' to see what could be watched.'),
+        h('li', null, 'Add all of it with ', h('code', null, 'sudo autoops-sentinel discover add all'), ', or pick from the list.'),
+        h('li', null, 'Come back here. New checks show up on their own.'))];
   }
   const rank = c => ATTENTION.indexOf(c.phase) * 3 + ['critical', 'warning', 'info'].indexOf(c.severity);
   const attention = checks.filter(c => ATTENTION.includes(c.phase)).sort((a, b) => rank(a) - rank(b));
