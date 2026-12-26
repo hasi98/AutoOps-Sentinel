@@ -252,48 +252,137 @@ fn judge_postgres_error(body: &[u8]) -> Answer {
     }
 }
 
-/// Reads the greeting and hangs up. The protocol has no goodbye before signing in, so the server
-/// counts an aborted connection. After `max_connect_errors` of them (100 by default) without a
-/// successful sign-in from the same address in between, it blocks that address. Loopback addresses
-/// are exempt; for a remote server, raise `max_connect_errors` or use a tcp check.
-async fn mysql(stream: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Answer> {
-    // Three bytes of length, one of sequence number.
-    let len = (stream.read_u32_le().await? & 0xff_ffff) as usize;
-    if len == 0 || len > MAX_ANSWER {
-        return Ok(Err("the answer is not from MySQL or MariaDB".into()));
+/// Tries to sign in as a user that does not exist, and is refused.
+///
+/// Hanging up after the greeting, as a plain tcp check does too, is a handshake error to the server.
+/// After `max_connect_errors` of those (100 by default) it blocks the address, for every program on
+/// this machine. A finished attempt that ends in "Access denied" is not counted, so the exchange
+/// always runs to its end. Only a server that stalls beyond the timeout still counts one.
+async fn mysql(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> std::io::Result<Answer> {
+    /// MariaDB may ask for one method after another.
+    const MAX_ROUNDS: usize = 20;
+
+    let Some((sequence, greeting)) = read_mysql(stream).await? else {
+        return Ok(Err(NOT_MYSQL.into()));
+    };
+    let version = match greeting.as_slice() {
+        [10, rest @ ..] => mysql_version(rest),
+        [0xff, error @ ..] => return Ok(judge_mysql_error(error)),
+        _ => return Ok(Err(NOT_MYSQL.into())),
+    };
+    let up = Ok(format!("(version {version}) answered"));
+
+    write_mysql(stream, sequence, &mysql_sign_in()).await?;
+    for _ in 0..MAX_ROUNDS {
+        let Some((sequence, packet)) = read_mysql(stream).await? else {
+            return Ok(Err(NOT_MYSQL.into()));
+        };
+        let reply = match packet.as_slice() {
+            // Let in, because the server has an account for anyone or checks nobody: say goodbye.
+            [0, ..] => {
+                stream.write_all(&[1, 0, 0, 0, 1]).await?;
+                return Ok(up);
+            }
+            [0xff, error @ ..] => return Ok(judge_mysql_error(error).and(up)),
+            [0xfe, request @ ..] => {
+                mysql_wrong_password(request.split(|byte| *byte == 0).next().unwrap_or_default())
+            }
+            // A further question from the same method, such as a password prompt.
+            _ => &[],
+        };
+        write_mysql(stream, sequence, reply).await?;
     }
-    let mut packet = vec![0; len];
-    // Reading all of it matters: closing with unread data would reset the connection.
-    stream.read_exact(&mut packet).await?;
-    Ok(judge_mysql_greeting(&packet))
+    Ok(Err("the server never finished the sign-in".into()))
 }
 
-fn judge_mysql_greeting(packet: &[u8]) -> Answer {
-    match packet {
-        [10, rest @ ..] => {
-            let version = rest.split(|byte| *byte == 0).next().unwrap_or_default();
-            let version: String = String::from_utf8_lossy(version)
-                .chars()
-                .filter(char::is_ascii_graphic)
-                .take(60)
-                .collect();
-            Ok(format!("(version {version}) answered"))
-        }
-        [0xff, low, high, message @ ..] => {
-            let code = u16::from_le_bytes([*low, *high]);
-            // An SQL state such as "#08004" may come first.
-            let message = match message {
-                [b'#', rest @ ..] if rest.len() >= 5 => &rest[5..],
-                message => message,
-            };
-            // This address may not sign in, which is a rule of a working server.
-            if code == 1130 {
-                return Ok("is running, answered".into());
-            }
-            Err(format!("{} ({code})", String::from_utf8_lossy(message)))
-        }
-        _ => Err("the answer is not from MySQL or MariaDB".into()),
+const NOT_MYSQL: &str = "the answer is not from MySQL or MariaDB";
+
+/// The sequence number and content of a packet, or None if it cannot be one.
+async fn read_mysql(
+    stream: &mut (impl AsyncRead + Unpin),
+) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    let header = stream.read_u32_le().await?;
+    let len = (header & 0xff_ffff) as usize;
+    if len == 0 || len > MAX_ANSWER {
+        return Ok(None);
     }
+    let mut packet = vec![0; len];
+    stream.read_exact(&mut packet).await?;
+    Ok(Some(((header >> 24) as u8, packet)))
+}
+
+/// Answers the packet numbered `sequence`.
+async fn write_mysql(
+    stream: &mut (impl AsyncWrite + Unpin),
+    sequence: u8,
+    content: &[u8],
+) -> std::io::Result<()> {
+    let header = content.len() as u32 | u32::from(sequence.wrapping_add(1)) << 24;
+    let mut packet = header.to_le_bytes().to_vec();
+    packet.extend(content);
+    stream.write_all(&packet).await
+}
+
+/// HandshakeResponse41 with an empty password.
+fn mysql_sign_in() -> Vec<u8> {
+    const LONG_PASSWORD: u32 = 1;
+    const PROTOCOL_41: u32 = 1 << 9;
+    const SECURE_CONNECTION: u32 = 1 << 15;
+    // Without it, servers whose accounts use newer methods count a handshake error.
+    const PLUGIN_AUTH: u32 = 1 << 19;
+    let mut packet = Vec::new();
+    packet.extend((LONG_PASSWORD | PROTOCOL_41 | SECURE_CONNECTION | PLUGIN_AUTH).to_le_bytes());
+    packet.extend((MAX_ANSWER as u32).to_le_bytes());
+    packet.push(33); // utf8, known to every version
+    packet.extend([0; 23]);
+    packet.extend(b"autoops-probe\0");
+    packet.push(0); // Length of the password
+    // Naming mysql_native_password could make MariaDB fall back to the pre-4.1 method and give up.
+    packet.extend(b"caching_sha2_password\0");
+    packet
+}
+
+/// An answer the method refuses as a wrong password and not as a protocol error. An empty one works
+/// for all but two methods of MariaDB, since even unknown users are asked for an existing
+/// account's method.
+fn mysql_wrong_password(method: &[u8]) -> &'static [u8] {
+    match method {
+        // Wants a signature of exactly this length.
+        b"client_ed25519" => &[0; 64],
+        // Any later answer counts as a protocol error; one that is not empty ends it here.
+        b"parsec" => &[0],
+        _ => &[],
+    }
+}
+
+fn mysql_version(greeting: &[u8]) -> String {
+    let version = greeting.split(|byte| *byte == 0).next().unwrap_or_default();
+    String::from_utf8_lossy(version)
+        .chars()
+        .filter(char::is_ascii_graphic)
+        .take(60)
+        .collect()
+}
+
+/// The content of an error packet after its first byte.
+fn judge_mysql_error(error: &[u8]) -> Answer {
+    // Refusing this user, address or method is a rule of a working server: access denied (three
+    // kinds), address not allowed, method too new or not loaded, encryption required, and
+    // MariaDB's blocked and locked accounts.
+    const UP: [u16; 9] = [1044, 1045, 1698, 1130, 1251, 1524, 3159, 4150, 4151];
+    let [low, high, message @ ..] = error else {
+        return Err(NOT_MYSQL.into());
+    };
+    let code = u16::from_le_bytes([*low, *high]);
+    if UP.contains(&code) {
+        return Ok("is running, answered".into());
+    }
+    // An SQL state such as "#08004" may come first.
+    let message = match message {
+        [b'#', rest @ ..] if rest.len() >= 5 => &rest[5..],
+        message => message,
+    };
+    Err(format!("{} ({code})", String::from_utf8_lossy(message)))
 }
 
 async fn redis(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> std::io::Result<Answer> {
@@ -501,42 +590,128 @@ mod tests {
         }
     }
 
+    fn mysql_packet(sequence: u8, content: &[u8]) -> Vec<u8> {
+        let mut packet = (content.len() as u32).to_le_bytes().to_vec();
+        packet[3] = sequence;
+        packet.extend(content);
+        packet
+    }
+
+    const GREETING: &[u8] = b"\x0a8.0.36\0\x01\0\0\0abcdefgh\0";
+    const DENIED: &[u8] = b"\xff\x15\x04#28000Access denied for user";
+
+    /// Greets, then sends each packet and expects that answer to it. The first answer, to the
+    /// greeting, must be a sign-in. Fails if the client hangs up while an answer is due.
+    async fn mysql_server(rounds: Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Outcome {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(&mysql_packet(0, GREETING)).await.unwrap();
+            let mut answer = read_answer(&mut stream, 1).await;
+            assert_eq!(answer, mysql_sign_in());
+            let mut sequence = 1;
+            for (packet, expected) in rounds {
+                sequence += 1;
+                stream
+                    .write_all(&mysql_packet(sequence, &packet))
+                    .await
+                    .unwrap();
+                if let Some(expected) = expected {
+                    sequence += 1;
+                    answer = read_answer(&mut stream, sequence).await;
+                    assert_eq!(answer, expected);
+                }
+            }
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            rest
+        });
+        let out = database(&Database {
+            engine: DatabaseEngine::Mysql,
+            host: "127.0.0.1".into(),
+            port,
+            timeout: GoDuration::secs(5),
+        })
+        .await;
+        let rest = server.await.unwrap();
+        // Only someone who was let in says goodbye.
+        assert!(rest.is_empty() || rest == [1, 0, 0, 0, 1], "{rest:?}");
+        out
+    }
+
+    async fn read_answer(stream: &mut TcpStream, sequence: u8) -> Vec<u8> {
+        let header = stream.read_u32_le().await.unwrap();
+        assert_eq!((header >> 24) as u8, sequence);
+        let mut answer = vec![0; (header & 0xff_ffff) as usize];
+        stream.read_exact(&mut answer).await.unwrap();
+        answer
+    }
+
+    #[test]
+    fn mysql_sign_in_is_laid_out_as_documented() {
+        let packet = mysql_sign_in();
+        assert_eq!(packet[..4], 0x0008_8201u32.to_le_bytes());
+        assert_eq!(packet[8], 33);
+        assert_eq!(packet[9..32], [0; 23]);
+        assert_eq!(&packet[32..], b"autoops-probe\0\0caching_sha2_password\0");
+    }
+
+    #[tokio::test]
+    async fn mysql_sign_in_always_ends() {
+        let switch = |method: &str| [b"\xfe", method.as_bytes(), b"\0salt\0"].concat();
+        let denied = || (DENIED.to_vec(), None);
+        for rounds in [
+            vec![denied()],
+            vec![(switch("mysql_native_password"), Some(vec![])), denied()],
+            // The pre-4.1 method has no name.
+            vec![(vec![0xfe], Some(vec![])), denied()],
+            vec![(switch("client_ed25519"), Some(vec![0; 64])), denied()],
+            vec![(switch("parsec"), Some(vec![0])), denied()],
+            // Two methods in turn, the second with a further prompt.
+            vec![
+                (switch("mysql_native_password"), Some(vec![])),
+                (switch("dialog"), Some(vec![])),
+                (b"\x04Password: ".to_vec(), Some(vec![])),
+                denied(),
+            ],
+            // An account for anyone.
+            vec![(b"\0\0\0\x02\0\0\0".to_vec(), None)],
+        ] {
+            let out = mysql_server(rounds).await;
+            assert!(out.healthy, "{}", out.detail);
+            assert!(out.detail.contains("(version 8.0.36) answered"));
+        }
+    }
+
     #[tokio::test]
     async fn judges_mysql() {
-        for (packet, healthy, text) in [
-            (
-                b"\x0a8.0.36\0\x01\0\0\0abcdefgh\0".as_slice(),
-                true,
-                "(version 8.0.36) answered",
-            ),
-            (
-                b"\xff\x10\x04Too many connections",
-                false,
-                "Too many connections (1040)",
-            ),
-            (
-                b"\xff\x10\x04#08004Too many connections",
-                false,
-                ": Too many connections (1040)",
-            ),
-            (
-                b"\xff\x69\x04Host '192.0.2.1' is blocked",
-                false,
-                "blocked (1129)",
-            ),
-            (
-                b"\xff\x6a\x04Host '192.0.2.1' is not allowed",
-                true,
-                "running",
-            ),
+        for (code, message, healthy) in [
+            (1040, "Too many connections", false),
+            (1129, "Host '192.0.2.1' is blocked", false),
+            (1053, "Server shutdown in progress", false),
+            (1130, "Host '192.0.2.1' is not allowed", true),
+            (1251, "Client does not support authentication", true),
+            (1524, "Plugin is not loaded", true),
         ] {
-            let mut answer = (packet.len() as u32).to_le_bytes().to_vec();
-            answer.extend(packet);
-            let out = probe(DatabaseEngine::Mysql, &answer).await;
-            assert_eq!(out.healthy, healthy, "{}", out.detail);
-            assert!(out.detail.contains(text), "{}", out.detail);
+            for state in ["", "#08004"] {
+                let mut packet = vec![0xff];
+                packet.extend(u16::to_le_bytes(code));
+                packet.extend(state.as_bytes());
+                packet.extend(message.as_bytes());
+                // Instead of the greeting, and in reply to the sign-in.
+                let first = probe(DatabaseEngine::Mysql, &mysql_packet(0, &packet)).await;
+                let later = mysql_server(vec![(packet, None)]).await;
+                for out in [first, later] {
+                    assert_eq!(out.healthy, healthy, "{}", out.detail);
+                    let shown = out.detail.ends_with(&format!(": {message} ({code})"));
+                    assert_eq!(shown, !healthy, "{}", out.detail);
+                }
+            }
         }
-        assert!(!probe(DatabaseEngine::Mysql, b"SSH-2.0-x\r\n").await.healthy);
+        for answer in [b"SSH-2.0-x\r\n".as_slice(), b""] {
+            assert!(!probe(DatabaseEngine::Mysql, answer).await.healthy);
+        }
     }
 
     #[tokio::test]
