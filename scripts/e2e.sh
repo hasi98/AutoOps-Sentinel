@@ -18,7 +18,7 @@ cleanup() {
   status=$?
   [ -n "$agent" ] && kill "$agent" 2>/dev/null && wait "$agent" 2>/dev/null || true
   systemctl stop "$unit" 2>/dev/null || true
-  rm -f "/run/systemd/system/$unit"
+  rm -f "/run/systemd/system/$unit" /etc/cron.d/autoops-e2e-job
   systemctl daemon-reload
   if [ $status -ne 0 ]; then
     echo "--- agent log"; tail -80 "$work/agent.log" 2>/dev/null || true
@@ -47,6 +47,8 @@ ExecStart=/bin/sleep infinity
 U
 systemctl daemon-reload
 systemctl start "$unit"
+mkdir -p /etc/cron.d
+echo '0 0 1 1 * root TOKEN=e2e-secret /bin/true --password e2e-secret' >/etc/cron.d/autoops-e2e-job
 
 cat >"$work/config.json" <<C
 {
@@ -124,6 +126,25 @@ pass "heartbeat accepted"
 api "$base/api/audit" | jq -e 'length >= 4' >/dev/null || fail "audit log is missing entries"
 pass "fixes are in the audit log"
 
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$base/api/server")" = 401 ] || fail "the server page is open without sign-in"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$base/api/server/history")" = 401 ] || fail "the server history is open without sign-in"
+api "$base/api/server" >"$work/server.json" || fail "server page"
+page() { jq -e "$2" "$work/server.json" >/dev/null || { jq -c '{notes, usage, ports}' "$work/server.json" | cut -c1-2000; fail "server page: $1"; }; }
+page "demo service" 'any(.services[]; .name == "autoops-e2e-demo" and .state == "running" and .watched == ["demo-service"] and .since > 0)'
+page "command to add a service" 'any(.services[]; .add != null and (.add | contains(" add service ")))'
+page "numbers" '(.usage.cpu | type) == "number" and .usage.memory.total_mb > 0 and .uptime > 0 and (.os | type) == "string"'
+page "root disk" 'any(.usage.disks[]; .path == "/" and .used_percent > 0 and .watched == ["root-disk"])'
+page "network" '.usage.network | length > 0 and all(.[]; .rx_mbps != null)'
+page "programs" '.programs | length > 5 and all(.[]; .count > 0 and .cpu != null)'
+page "own port" 'any(.ports[]; .port == '"${listen##*:}"' and .program != null and (.watched | contains(["dashboard-port", "dashboard-page"])))'
+page "timers" 'any(.jobs[]; .source == "timer" and .next != null)'
+page "cron job" 'any(.jobs[]; .name == "autoops-e2e-job" and .runs == "true" and .next != null and .watched == [])'
+if grep -q e2e-secret "$work/server.json"; then fail "a secret from a crontab is on the server page"; fi
+pass "server page shows what runs here"
+server_history() { api "$base/api/server/history?hours=1" | jq -e 'length > 0 and .[-1].cpu != null and .[-1].memory > 0 and .[-1].disk > 0 and .[-1].rx != null'; }
+for _ in 1 2; do server_history >/dev/null 2>&1 || sleep 15; done
+wait_for "server history has samples" server_history
+
 rm "$work/db"
 wait_for "database failure is noticed" is database unhealthy
 sleep 4
@@ -146,6 +167,7 @@ jar="$work/cookies"
 curl -fsS -c "$jar" -H 'Content-Type: application/json' -d '{"username":"eve","password":"e2e-password-1"}' "$base/api/login"
 curl -fsS -b "$jar" "$base/api/me" | jq -e '.name == "eve" and .role == "viewer"' >/dev/null || fail "account sign-in"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" -H 'X-AutoOps: 1' -X POST "$base/api/checks/load/run")" = 403 ] || fail "a viewer could act"
+curl -fsS -b "$jar" "$base/api/server" | jq -e '.services | length > 0' >/dev/null || fail "a viewer could not see the server page"
 pass "a viewer can look but not act"
 
 curl -fsS "$base/status.json" | jq -e '.checks | length == 1 and .[0].name == "demo-service"' >/dev/null || fail "status page"

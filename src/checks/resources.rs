@@ -33,7 +33,7 @@ async fn cpu_used() -> Result<f64, String> {
 
 /// user, nice, system, idle, iowait, irq, softirq, steal.
 /// The guest columns that follow are already counted in user and nice.
-fn cpu_times(stat: &str) -> Result<[u64; 8], String> {
+pub(crate) fn cpu_times(stat: &str) -> Result<[u64; 8], String> {
     let line = stat
         .lines()
         .find_map(|line| line.strip_prefix("cpu "))
@@ -49,7 +49,7 @@ fn cpu_times(stat: &str) -> Result<[u64; 8], String> {
     Ok(times)
 }
 
-fn busy_percent(before: &[u64; 8], after: &[u64; 8]) -> Option<f64> {
+pub(crate) fn busy_percent(before: &[u64; 8], after: &[u64; 8]) -> Option<f64> {
     // The kernel lets some of these, notably iowait, step back a little.
     let spent = |i: usize| after[i].saturating_sub(before[i]);
     let total: u64 = (0..8).map(spent).sum();
@@ -138,30 +138,29 @@ async fn traffic(interface: &str) -> Result<(f64, f64), String> {
     Err(format!("{interface}: traffic counters keep resetting"))
 }
 
-/// Bytes received and sent since the interface came up.
+/// Every interface in /proc/net/dev with its bytes received and sent since it came up.
+pub(crate) fn interfaces(net_dev: &str) -> impl Iterator<Item = (&str, Option<(u64, u64)>)> {
+    net_dev.lines().filter_map(|line| {
+        // An alias such as eth0:1 has a colon of its own.
+        let (name, counters) = line.rsplit_once(':')?;
+        let column = |i| counters.split_whitespace().nth(i)?.parse().ok();
+        Some((name.trim(), column(0).zip(column(8))))
+    })
+}
+
 fn interface_bytes(net_dev: &str, interface: &str) -> Result<(u64, u64), String> {
-    // An alias such as eth0:1 has a colon of its own.
-    let interfaces = || {
-        net_dev
-            .lines()
-            .filter_map(|line| line.rsplit_once(':'))
-            .map(|(name, counters)| (name.trim(), counters))
-    };
-    let Some((_, counters)) = interfaces().find(|(name, _)| *name == interface) else {
-        let names: Vec<_> = interfaces().map(|(name, _)| name).collect();
+    let Some((_, bytes)) = interfaces(net_dev).find(|(name, _)| *name == interface) else {
+        let names: Vec<_> = interfaces(net_dev).map(|(name, _)| name).collect();
         return Err(format!(
             "no network interface {interface:?}, available: {}",
             names.join(", ")
         ));
     };
-    let column = |i| counters.split_whitespace().nth(i)?.parse().ok();
-    column(0)
-        .zip(column(8))
-        .ok_or_else(|| format!("unexpected /proc/net/dev line for {interface}"))
+    bytes.ok_or_else(|| format!("unexpected /proc/net/dev line for {interface}"))
 }
 
 /// None when a counter went backwards.
-fn mbps(before: (u64, u64), after: (u64, u64), elapsed: Duration) -> Option<(f64, f64)> {
+pub(crate) fn mbps(before: (u64, u64), after: (u64, u64), elapsed: Duration) -> Option<(f64, f64)> {
     let rate = |before, after: u64| {
         Some(after.checked_sub(before)? as f64 * 8.0 / 1e6 / elapsed.as_secs_f64())
     };

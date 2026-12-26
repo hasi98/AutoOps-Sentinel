@@ -2,9 +2,9 @@
 mod jobs;
 mod network;
 mod probes;
-mod resources;
+pub(crate) mod resources;
 mod services;
-mod system;
+pub(crate) mod system;
 mod watch;
 
 pub use watch::file_key;

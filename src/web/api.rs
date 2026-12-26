@@ -3,6 +3,7 @@ use super::{App, Error, audit, auth, auth::Caller, lock};
 use crate::{
     alert,
     config::{Common, Kind},
+    inventory::{self, Collector, Watches},
     maintenance,
     model::*,
     remediate,
@@ -13,7 +14,8 @@ use axum::{
         Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
-    http::StatusCode,
+    http::{StatusCode, header},
+    response::IntoResponse,
     routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -46,6 +48,7 @@ pub struct Inner {
     heartbeats: Vec<(auth::Hash, String)>,
     uptime: Mutex<Option<(Instant, HashMap<String, f64>)>>,
     diagnosing: Mutex<HashSet<String>>,
+    inventory: Collector,
 }
 
 #[derive(Clone)]
@@ -60,7 +63,13 @@ impl Deref for Api {
 
 /// Everything here needs sign-in.
 pub fn routes(api: Api) -> Router {
-    Router::new()
+    let mut router = Router::new();
+    if api.app.cfg.web.server_page {
+        router = router
+            .route("/api/server", get(server))
+            .route("/api/server/history", get(server_history));
+    }
+    router
         .route("/api/overview", get(overview))
         .route("/api/checks/{name}", get(check))
         .route("/api/checks/{name}/run", post(run_check))
@@ -96,6 +105,7 @@ impl Api {
             .collect();
         Self(Arc::new(Inner {
             app,
+            inventory: Collector::new(crate::hub::host()),
             host: crate::hub::host(),
             checks,
             heartbeats,
@@ -232,12 +242,36 @@ struct Hours {
     hours: Option<i64>,
 }
 
+impl Hours {
+    fn get(self) -> Result<i64> {
+        let hours = self.hours.unwrap_or(24);
+        if !(1..=720).contains(&hours) {
+            return Err(Error::bad("hours must be 1 to 720"));
+        }
+        Ok(hours)
+    }
+}
+
+async fn server(State(api): State<Api>) -> Result<impl IntoResponse> {
+    let watches = Watches {
+        checks: &api.checks,
+        config: &api.app.cfg.path,
+    };
+    let body = api.inventory.json(&watches).await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], body))
+}
+
+async fn server_history(
+    State(api): State<Api>,
+    query: Params<Hours>,
+) -> Result<Json<Vec<inventory::Point>>> {
+    let hours = query?.0.get()?;
+    Ok(Json(inventory::history(&api.app.store, hours, now())?))
+}
+
 async fn check(State(api): State<Api>, name: Name, query: Params<Hours>) -> Result<Json<Value>> {
     let Path(name) = name?;
-    let hours = query?.hours.unwrap_or(24);
-    if !(1..=720).contains(&hours) {
-        return Err(Error::bad("hours must be 1 to 720"));
-    }
+    let hours = query?.0.get()?;
     let found = api.find(&name)?;
     let store = &api.app.store;
     let uptime = store
