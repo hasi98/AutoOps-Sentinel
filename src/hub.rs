@@ -122,7 +122,7 @@ fn instructions(cfg: &Config, name: &str, token: &str) -> String {
         .filter(|line| !matches!(*line, "{" | "}"))
         .collect();
     let mut text = format!(
-        "Added {name}. On that server, put this in /etc/autoops-sentinel/config.json, next to the\nother settings, and restart autoops-sentinel there:\n\n{}\n\n",
+        "Added {name}. On that server, put this in /etc/autoops-sentinel/config.json, next to the\nother settings. The agent there picks it up by itself:\n\n{}\n\n",
         settings.join("\n")
     );
     if known.is_none() {

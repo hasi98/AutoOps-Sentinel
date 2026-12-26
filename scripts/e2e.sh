@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test. Needs root, systemd, curl and jq. Creates a throwaway service, breaks it,
-# and expects the agent to repair it; also covers escalation, approval, alerts, heartbeats and the API.
+# and expects the agent to repair it; also covers escalation, approval, alerts,
+# heartbeats, the API, dependencies, reload, accounts, the hub, the status page and metrics.
 # Usage: sudo scripts/e2e.sh <binary> [listen address]
 set -euo pipefail
 
@@ -51,7 +52,8 @@ cat >"$work/config.json" <<C
 {
   "interval": "1s", "command_timeout": "5s", "alert_cooldown": "10m",
   "state_dir": "$work/state", "log_file": "$work/alerts.jsonl",
-  "web": {"enabled": true, "listen": "$listen"},
+  "web": {"enabled": true, "listen": "$listen", "metrics": true, "hub": true,
+    "status_page": {"enabled": true, "title": "E2E", "checks": ["demo-service"]}},
   "disk_checks": [{"name": "root-disk", "path": "/", "max_used_percent": 100}],
   "memory_checks": [{"name": "memory", "min_available_mb": 1}],
   "load_checks": [{"name": "load", "max_load_1": 10000}],
@@ -61,20 +63,37 @@ cat >"$work/config.json" <<C
   "http_checks": [{"name": "dashboard-page", "url": "$base/", "contains": "AutoOps", "fail_threshold": 5}],
   "process_checks": [{"name": "init-process", "process": "systemd"}],
   "heartbeat_checks": [{"name": "backup", "token": "e2e-token-0123456789", "period": "1h"}],
+  "cpu_checks": [{"name": "cpu", "max_used_percent": 101}],
+  "swap_checks": [{"name": "swap", "max_used_percent": 101}],
+  "inode_checks": [{"name": "inodes", "path": "/", "max_used_percent": 101}],
+  "network_checks": [{"name": "loopback-traffic", "interface": "lo", "max_rx_mbps": 1000000}],
+  "dns_checks": [{"name": "localhost-name", "host": "localhost", "expect": ["127.0.0.1"]}],
+  "file_checks": [{"name": "watched-file", "path": "$work/watched"}],
+  "log_checks": [
+    {"name": "app-log", "file": "$work/app.log", "pattern": "ERROR", "within": "3s"},
+    {"name": "demo-journal", "service": "$unit", "pattern": "never-logged"}
+  ],
+  "login_checks": [{"name": "failed-logins", "max_failures": 1000000}],
   "command_checks": [
+    {"name": "database", "command": "test -e $work/db"},
+    {"name": "app", "command": "test -e $work/db", "depends_on": ["database"], "remediation": ["touch $work/app-was-fixed"]},
     {"name": "stubborn", "command": "echo 42; exit 1", "max_attempts": 2, "backoff": "1s", "remediation": ["echo tried >> $work/stubborn"]},
     {"name": "risky", "command": "test -e $work/fixed", "remediation": ["touch $work/fixed"], "approval": true}
   ]
 }
 C
 
+echo one >"$work/watched"
+: >"$work/app.log"
+touch "$work/db"
 "$bin" check-config -config "$work/config.json" && pass "config is valid"
 "$bin" -config "$work/config.json" >"$work/agent.log" 2>&1 &
 agent=$!
 
 state() { "$bin" status --json -config "$work/config.json" | jq -er --arg n "$1" '.. | objects | select(.name? == $n) | .phase' | head -1; }
 is() { [ "$(state "$1")" = "$2" ]; }
-for check in root-disk memory load demo-service dashboard-port dashboard-page init-process backup; do
+for check in root-disk memory load demo-service dashboard-port dashboard-page init-process backup \
+  cpu swap inodes loopback-traffic localhost-name watched-file app-log demo-journal failed-logins database app; do
   wait_for "$check is healthy" is "$check" healthy
 done
 
@@ -104,6 +123,49 @@ wait_for "check recovered after approval" is risky healthy
 pass "heartbeat accepted"
 api "$base/api/audit" | jq -e 'length >= 4' >/dev/null || fail "audit log is missing entries"
 pass "fixes are in the audit log"
+
+rm "$work/db"
+wait_for "database failure is noticed" is database unhealthy
+sleep 4
+[ ! -e "$work/app-was-fixed" ] || fail "app was fixed while its database was down"
+pass "app waits for its database"
+touch "$work/db"
+wait_for "app recovers with its database" is app healthy
+
+echo two >"$work/watched"
+wait_for "changed file is noticed" is watched-file unhealthy
+"$bin" reset watched-file -config "$work/config.json" >/dev/null
+wait_for "changed file is accepted by reset" is watched-file healthy
+
+echo "an ERROR line" >>"$work/app.log"
+wait_for "error in a log is noticed" is app-log unhealthy
+wait_for "log check recovers when the error is old" is app-log healthy
+
+echo e2e-password-1 | "$bin" user add eve viewer -config "$work/config.json" >/dev/null
+jar="$work/cookies"
+curl -fsS -c "$jar" -H 'Content-Type: application/json' -d '{"username":"eve","password":"e2e-password-1"}' "$base/api/login"
+curl -fsS -b "$jar" "$base/api/me" | jq -e '.name == "eve" and .role == "viewer"' >/dev/null || fail "account sign-in"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" -H 'X-AutoOps: 1' -X POST "$base/api/checks/load/run")" = 403 ] || fail "a viewer could act"
+pass "a viewer can look but not act"
+
+curl -fsS "$base/status.json" | jq -e '.checks | length == 1 and .[0].name == "demo-service"' >/dev/null || fail "status page"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$base/metrics")" = 401 ] || fail "metrics are open without sign-in"
+api "$base/metrics" | grep -q demo-service || fail "metrics"
+pass "status page and metrics"
+
+# The agent becomes its own hub client, through a changed config file.
+server_token=$(api -X POST -H 'Content-Type: application/json' -d '{"name":"itself"}' "$base/api/servers" | jq -er .token)
+jq --arg url "$base" --arg token "$server_token" '. + {hub: {url: $url, token: $token, interval: "10s"}}' \
+  "$work/config.json" >"$work/config.new"
+mv "$work/config.new" "$work/config.json"
+wait_for "changed config is loaded without a restart" grep -q "config reloaded" "$work/agent.log"
+server_online() { api "$base/api/servers" | jq -e '.[0].online and (.[0].checks | length > 10)'; }
+wait_for "server reports to the hub" server_online
+kill -0 "$agent" || fail "agent ended during the reload"
+echo '{ broken' >"$work/config.json"
+wait_for "broken config is refused" grep -q "changed config is not valid" "$work/agent.log"
+api "$base/api/overview" >/dev/null || fail "agent stopped on a broken config"
+pass "agent goes on with the old config"
 
 kill -TERM "$agent"
 wait "$agent" || fail "agent did not stop cleanly"
