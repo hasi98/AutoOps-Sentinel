@@ -16,7 +16,7 @@ use tokio::sync::oneshot::{self, error::TryRecvError};
 
 /// Runs blocking work in its own thread, so a hung mount cannot stall the agent or its shutdown.
 /// While a check's earlier thread is still stuck, later runs wait on it instead of adding another.
-async fn blocking(
+pub(super) async fn blocking(
     name: &str,
     timeout: Duration,
     work: impl FnOnce() -> Outcome + Send + 'static,
@@ -86,7 +86,7 @@ fn judge_disk(cfg: &Disk, total: u64, available: u64) -> Outcome {
     outcome(used <= cfg.max_used_percent, detail, Some(used))
 }
 
-fn read_proc(path: &str) -> Result<String, String> {
+pub(super) fn read_proc(path: &str) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
 }
 
@@ -105,11 +105,15 @@ pub fn memory(cfg: &Memory) -> Outcome {
 }
 
 fn available_kb(meminfo: &str) -> Result<u64, String> {
+    meminfo_kb(meminfo, "MemAvailable")
+}
+
+pub(super) fn meminfo_kb(meminfo: &str, field: &str) -> Result<u64, String> {
     meminfo
         .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
         .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
-        .ok_or_else(|| "MemAvailable not found in /proc/meminfo".into())
+        .ok_or_else(|| format!("{field} not found in /proc/meminfo"))
 }
 
 pub fn load(cfg: &Load) -> Outcome {
