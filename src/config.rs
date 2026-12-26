@@ -712,6 +712,8 @@ pub struct Web {
     pub metrics: bool,
     /// Accept reports from other servers and show them.
     pub hub: bool,
+    /// The "This server" page: what runs here and how busy it is.
+    pub server_page: bool,
     pub status_page: StatusPage,
 }
 /// A page at `/status` that anyone who can reach the dashboard's port may read.
@@ -732,6 +734,7 @@ impl Default for Web {
             secure_cookie: false,
             metrics: false,
             hub: false,
+            server_page: true,
             status_page: StatusPage::default(),
         }
     }

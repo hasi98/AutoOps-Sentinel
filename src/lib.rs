@@ -11,6 +11,7 @@ pub mod engine;
 pub mod exec;
 pub mod hub;
 pub mod install;
+pub mod inventory;
 pub mod log;
 pub mod maintenance;
 pub mod model;
