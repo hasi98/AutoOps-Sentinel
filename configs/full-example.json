@@ -4,7 +4,7 @@
   "alert_cooldown": "10m",
   "log_file": "/var/log/autoops-sentinel/alerts.jsonl",
   "web": {
-    "enabled": true, "listen": "127.0.0.1:8080", "metrics": true, "hub": false,
+    "enabled": true, "listen": "127.0.0.1:8080", "metrics": true, "hub": false, "server_page": true,
     "status_page": { "enabled": false, "title": "My services", "checks": ["website"] }
   },
   "ai": { "enabled": false, "auto": false },

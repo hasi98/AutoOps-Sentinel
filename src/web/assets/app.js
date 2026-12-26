@@ -1315,12 +1315,13 @@ const gauge = (key, title, value, used, about, mark) => h('li', { key },
   h('h3', null, title), h('p', { class: 'figure' }, value, used >= 90 && badge(['Almost full', 'warn'])), bar(used), about && h('p', { class: 'muted' }, about), mark);
 
 const LANES = 4;
-function usageSection({ usage: u }) {
+function usageSection({ usage: u, notes }) {
   const memory = u.memory ?? {}, swap = u.swap ?? {}, inUse = memory.total_mb - memory.available_mb;
   const [one, five, fifteen] = u.load ?? [];
   const lane = ([key, n]) => h('p', { key }, h('strong', null, n.name), ' ', h('span', { class: 'lane' }, `${n.rx_mbps == null ? 'unknown' : num(n.rx_mbps)} in, ${n.tx_mbps == null ? 'unknown' : num(n.tx_mbps)} out`));
   const lanes = withKeys(u.network ?? [], n => n.name).map(lane);
   return section('How busy it is', 'usage',
+    notes.usage && h('p', { class: 'advice', key: 'note' }, h('strong', null, 'Not complete: '), notes.usage),
     h('ul', { class: 'gauges' },
       h('li', { key: 'cpu' }, h('h3', null, 'Processor (CPU)'), h('p', { class: 'figure' }, percent(u.cpu)), bar(u.cpu),
         u.cores > 0 && h('p', { class: 'muted' }, u.cores === 1 ? 'Of its one core' : `Of all ${u.cores} cores together`), watchMark(u.cpu_watch, 'cpu', 'the processor')),
@@ -1329,7 +1330,7 @@ function usageSection({ usage: u }) {
       swap.total_mb > 0
         ? h('li', { key: 'swap' }, h('h3', null, 'Swap'), h('p', { class: 'figure' }, percent(share(swap.used_mb, swap.total_mb))), bar(share(swap.used_mb, swap.total_mb)),
           h('p', { class: 'muted' }, `${size(swap.used_mb)} of ${size(swap.total_mb)}. Disk space used when memory runs short.`), watchMark(u.swap_watch, 'swap', 'the swap space'))
-        : h('li', { key: 'no-swap' }, h('h3', null, 'Swap'), h('p', { class: 'figure' }, 'None'), h('p', { class: 'muted' }, 'No disk space is set aside for when memory runs short.')),
+        : h('li', { key: 'no-swap' }, h('h3', null, 'Swap'), h('p', { class: 'figure' }, swap.total_mb == null ? 'Unknown' : 'None'), swap.total_mb === 0 && h('p', { class: 'muted' }, 'No disk space is set aside for when memory runs short.')),
       withKeys(u.disks ?? [], d => d.path).map(([key, d]) => gauge(`disk-${key}`, `Disk ${d.path}`, percent(d.used_percent), d.used_percent,
         `${size(d.available_mb)} free of ${size(d.total_mb)}`, watchMark(d, `disk-${key}`, `disk ${d.path}`))),
       h('li', { key: 'load' }, h('h3', null, 'Load'), h('p', { class: 'figure' }, one == null ? 'Unknown' : num(one)), bar(share(one, u.cores)),

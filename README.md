@@ -72,6 +72,8 @@ Get the sign-in token with `sudo autoops-sentinel token`. From your own computer
 ssh -L 8080:127.0.0.1:8080 user@your-server
 ```
 
+The **This server** page shows what runs on the server: processor, memory, disk and network use with graphs, services, scheduled jobs, programs, containers and open ports. Each one that can be watched says whether it is, with the command to add it. The page can't change anything and never shows full commands, because they can hold passwords. Details are collected only while the page is open. Any signed-in account can see it; turn it off with `"server_page": false` under `web`.
+
 The dashboard can approve commands that run as root. It uses plain HTTP, so don't put it directly on the internet: use the tunnel, or an HTTPS reverse proxy with `"secure_cookie": true`.
 
 ## Commands
