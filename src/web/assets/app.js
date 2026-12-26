@@ -199,6 +199,8 @@ const SHAPES = {
   stop: ['M5 1.5h6L14.5 5v6L11 14.5H5L1.5 11V5z', 'M4.8 8h6.4'],
   wait: ['M8 2a6 6 0 1 0 0 12a6 6 0 0 0 0-12z', 'M8 5v3.2l2 1.3'],
   pause: ['M2 2h12v12H2z', 'M6 5v6M10 5v6'],
+  seen: ['M.8 8C2.8 4.7 5.2 3 8 3s5.2 1.7 7.2 5c-2 3.3-4.4 5-7.2 5S2.8 11.3.8 8z', 'M8 6.4a1.6 1.6 0 1 0 0 3.2a1.6 1.6 0 0 0 0-3.2z'],
+  unseen: ['M.8 8C2.8 4.7 5.2 3 8 3s5.2 1.7 7.2 5c-2 3.3-4.4 5-7.2 5S2.8 11.3.8 8z', 'M2.5 13.8L13.5 2.2'],
 };
 const icon = tone => s('svg', { class: `icon ${tone}`, viewBox: '0 0 16 16', width: 16, height: 16, 'aria-hidden': 'true' },
   s('path', { class: 'shape', d: SHAPES[tone][0] }), s('path', { class: 'mark', d: SHAPES[tone][1] }));
@@ -261,6 +263,8 @@ const state = {
   retryAt: 0,
   hours: 24,
   filter: '',
+  serverFilter: '', // both filters of the page about this server
+  onlyUnwatched: false,
   acts: {}, // action key -> { status: 'pending'|'ok'|'err', text, since }
   confirm: 0, // approval id, or key of a confirmable(), awaiting its second click
   confirmAt: 0,
@@ -315,7 +319,7 @@ async function api(method, path, body, timeout = 20000) {
 
 function signedOut(note) {
   clearTimeout(pollTimer);
-  Object.assign(state, { signedIn: false, loginNote: note, me: null, demoted: false, overview: null, settings: null, error: '', acts: {}, confirm: 0, decided: {}, page: {}, filter: '' });
+  Object.assign(state, { signedIn: false, loginNote: note, me: null, demoted: false, overview: null, settings: null, error: '', acts: {}, confirm: 0, decided: {}, page: {}, filter: '', serverFilter: '', onlyUnwatched: false });
   render();
   $('.sign-in input')?.focus();
 }
@@ -437,7 +441,7 @@ function parseRoute() {
     if (!name) return { name: 'overview' };
     if (name === 'check' && rest[0]) return { name, check: decodeURIComponent(rest.join('/')) };
     if (name === 'activity') return { name, tab: rest[0] === 'fixes' ? 'fixes' : 'alerts', check: new URLSearchParams(query).get('check') ?? '' };
-    if (name === 'maintenance' || name === 'settings' || name === 'servers') return { name };
+    if (name === 'maintenance' || name === 'settings' || name === 'server' || name === 'servers') return { name };
   } catch { /* badly encoded address */ }
   return { name: 'missing' };
 }
@@ -499,6 +503,18 @@ async function loadPage() {
       const data = await api('GET', '/maintenance');
       if (!current()) return;
       page.data = data;
+    } else if (route.name === 'server') {
+      if (Date.now() - (page.historyAt ?? 0) > (hours > 1 ? 120000 : 30000)) loadHistory(page);
+      // Collecting can take seconds, so one request at a time.
+      if (page.collecting) return;
+      page.collecting = true;
+      try {
+        const data = await api('GET', '/server', undefined, 60000);
+        if (!current()) return;
+        page.data = data;
+      } finally {
+        page.collecting = false;
+      }
     } else if (route.name === 'servers') {
       const data = await api('GET', '/servers');
       if (!current()) return;
@@ -519,6 +535,8 @@ async function loadPage() {
     if (!current()) return;
     page.error = e.message;
     page.missing = e.status === 404;
+    // The page was turned off after the settings were read: read them again, so the menu follows.
+    if (page.missing && route.name === 'server' && serverPageOn()) api('GET', '/settings').then(v => { state.settings = v; render(); }, () => {});
   }
   render();
 }
@@ -535,6 +553,9 @@ function refreshPage() {
   const age = Date.now() - (state.page.loadedAt ?? 0);
   if (route.name === 'check') {
     if (signature(route.check) !== state.page.seen || age > (state.hours > 24 ? 60000 : 15000)) loadPage();
+  } else if (route.name === 'server') {
+    // Collecting costs the server something, so nothing is asked while nobody can see the answer.
+    if (!document.hidden && !state.page.collecting && age > (state.page.missing ? 60000 : POLL - 1000)) loadPage();
   } else if (['activity', 'maintenance', 'servers'].includes(route.name)) {
     if (age > 14000) loadPage();
   } else if (route.name === 'settings' && (state.page.error || (isAdmin() && !state.page.users))) loadPage();
@@ -542,7 +563,7 @@ function refreshPage() {
 
 /* ---------- Shell ---------- */
 
-const NAV = [['#/', 'Overview', ['overview', 'check']], ['#/servers', 'Servers', ['servers']], ['#/activity/alerts', 'Activity', ['activity']], ['#/maintenance', 'Maintenance', ['maintenance']], ['#/settings', 'Settings', ['settings']]];
+const NAV = [['#/', 'Overview', ['overview', 'check']], ['#/server', 'This server', ['server']], ['#/servers', 'Other servers', ['servers']], ['#/activity/alerts', 'Activity', ['activity']], ['#/maintenance', 'Maintenance', ['maintenance']], ['#/settings', 'Settings', ['settings']]];
 
 function viewHeader() {
   const o = state.overview;
@@ -551,7 +572,7 @@ function viewHeader() {
     h('div', { class: 'brand' }, h('strong', null, o?.host || 'AutoOps Sentinel'),
       h('span', { class: 'muted' }, state.error ? 'Not connected' : o ? (o.last_run ? ['Last check ', time(o.last_run)] : 'No checks have run yet') : 'Connecting…'),
       state.me && h('span', { class: 'muted' }, state.me.name ? `Signed in as ${state.me.name}${isAdmin() ? '' : ' (view only)'}` : 'Signed in with the access token')),
-    h('nav', { 'aria-label': 'Main' }, NAV.filter(([, label]) => label !== 'Servers' || o?.hub).map(([href, label, names]) =>
+    h('nav', { 'aria-label': 'Main' }, NAV.filter(([href]) => (href !== '#/servers' || o?.hub) && (href !== '#/server' || serverPageOn())).map(([href, label, names]) =>
       h('a', { href, 'aria-current': names.includes(route.name) ? 'page' : null }, label,
         label === 'Overview' && waiting ? h('span', { class: 'count', title: 'Fixes waiting for approval' }, String(waiting), h('span', { class: 'sr' }, ' waiting for approval')) : null))),
   ];
@@ -589,9 +610,9 @@ function render() {
   const key = signIn ? 'sign-in' : !state.overview ? 'loading' : [route.name, route.tab, route.check].join('|');
   patchChildren(main, [h('div', { key, class: `page ${signIn ? 'sign-in' : ''}` }, view)]);
   if (focused?.isConnected && focused !== document.activeElement) focused.focus({ preventScroll: true });
-  drawChart();
+  drawCharts();
   const o = state.overview;
-  const title = signIn ? 'Sign in' : route.name === 'check' ? route.check : { overview: 'Overview', servers: 'Servers', activity: 'Activity', maintenance: 'Maintenance', settings: 'Settings' }[route.name] ?? 'Not found';
+  const title = signIn ? 'Sign in' : route.name === 'check' ? route.check : { overview: 'Overview', server: 'This server', servers: 'Other servers', activity: 'Activity', maintenance: 'Maintenance', settings: 'Settings' }[route.name] ?? 'Not found';
   document.title = `${o?.pending_approvals.length ? `(${o.pending_approvals.length}) ` : ''}${title} · ${o?.host || 'AutoOps Sentinel'}`;
 }
 
@@ -792,6 +813,8 @@ function viewOverview() {
 /* ---------- Check page ---------- */
 
 const HOURS = [[1, '1 hour'], [24, '24 hours'], [168, '7 days']];
+const rangeTabs = load => h('div', { class: 'tabs', role: 'group', 'aria-label': 'Time range' }, HOURS.map(([n, label]) =>
+  h('button', { type: 'button', 'aria-pressed': String(state.hours === n), onclick: () => { if (state.hours !== n) { state.hours = n; render(); load(); } } }, label)));
 const CONFIG_WORDS = {
   path: 'Folder', max_used_percent: 'Unhealthy above (% used)', min_available_mb: 'Unhealthy below (MB available)', max_load_1: 'Unhealthy above (load)', service: 'Service',
   url: 'Address', expect_status: 'Accepted status codes', contains: 'Page must contain', timeout: 'Timeout', host: 'Host', port: 'Port', min_days_left: 'Unhealthy below (days left)',
@@ -873,9 +896,8 @@ function viewCheck() {
     approvalsFor(c.name).map(a => approvalItem(a, true)),
     data && [
       section('History', 'history',
-        h('div', { class: 'tabs', role: 'group', 'aria-label': 'Time range' }, HOURS.map(([n, label]) =>
-          h('button', { type: 'button', 'aria-pressed': String(state.hours === n), onclick: () => { if (state.hours !== n) { state.hours = n; render(); loadPage(); } } }, label))),
-        data.samples.length ? [h('div', { key: 'chart', id: 'chart', own: true }), sampleTable(data.samples, c)] : h('p', { class: 'muted', key: 'none' }, 'No results in this time range yet.')),
+        rangeTabs(loadPage),
+        data.samples.length ? [h('div', { key: 'chart', id: 'chart', class: 'chart', own: true }), sampleTable(data.samples, c)] : h('p', { class: 'muted', key: 'none' }, 'No results in this time range yet.')),
       section('What the agent does when this fails', 'levels', viewLevels(c, levels)),
       ((state.overview.ai_enabled && isAdmin()) || data.diagnoses.length > 0) && section('AI diagnosis', 'ai', viewDiagnoses(c, data.diagnoses, broken)),
       section('Recent fixes', 'fixes',
@@ -974,17 +996,25 @@ function thin(points, columns, from, to) {
   return out;
 }
 
-const chart = { hover: null };
-function drawChart() {
-  const host = $('#chart'), data = state.page.data;
-  if (!host || !data) return;
-  host.classList.toggle('loading', state.page.hours !== state.hours);
-  const width = host.clientWidth, last = data.samples.at(-1);
-  const drawn = [width, data.samples.length, last.time, state.page.hours].join();
+function drawCharts() {
+  const { data, hours, history: past } = state.page;
+  if (route.name === 'check' && data) drawChart($('#chart'), data.samples, hours, metricOf(data.check, data.config), true);
+  if (route.name === 'server' && past) {
+    for (const [key, title, unit] of LINES) {
+      const host = $(`#chart-${key}`);
+      if (host) drawChart(host, linePoints(past.rows, key), past.hours, { title, unit, limits: [] }, false);
+    }
+  }
+}
+/** Draws samples as a line, with a strip below that shows when they were healthy if `health` is set. */
+function drawChart(host, samples, hours, m, health) {
+  if (!host) return;
+  host.classList.toggle('loading', hours !== state.hours);
+  const width = host.clientWidth, last = samples.at(-1);
+  const drawn = [width, samples.length, last.time, hours].join();
   if (!width || host._drawn === drawn) return;
   host._drawn = drawn;
 
-  const { samples } = data, hours = state.page.hours, c = data.check, m = metricOf(c, data.config);
   const to = Math.max(now(), last.time), from = to - hours * 3600;
   const points = samples.filter(p => p.metric != null);
   const hasLine = points.length > 0;
@@ -994,7 +1024,7 @@ function drawChart() {
   for (const p of points) { low = Math.min(low, p.metric); high = Math.max(high, p.metric); }
   const ticks = m.unit === '%' ? [0, 25, 50, 75, 100] : niceTicks(low, high === low ? low + 1 : high + (high - low) * 0.04, m.whole);
   const left = hasLine ? 12 + 7.5 * Math.max(...ticks.map(t => num(t).length)) : 0;
-  const right = width - 6, top = 12, bottom = hasLine ? 190 : top, strip = hasLine ? bottom + 16 : 8, height = strip + 42;
+  const right = width - 6, top = 12, bottom = !hasLine ? top : health ? 190 : 130, strip = !health ? bottom - 16 : hasLine ? bottom + 16 : 8, height = strip + 42;
   const x = t => left + (Math.max(from, Math.min(to, t)) - from) / (to - from) * (right - left);
   const y = v => bottom - Math.max(0, Math.min(1, (v - ticks[0]) / (ticks.at(-1) - ticks[0]))) * (bottom - top);
 
@@ -1013,7 +1043,7 @@ function drawChart() {
     const w = Math.max(x(run.end) - x(run.start), run.healthy ? 1 : 3), tall = run.healthy ? 6 : 16;
     svg.append(s('rect', { class: run.healthy ? 'up' : 'down', x: Math.min(x(run.start), right - w), y: strip + 8 - tall / 2, width: w, height: tall }));
   };
-  samples.forEach((p, i) => {
+  if (health) samples.forEach((p, i) => {
     const next = samples[i + 1]?.time, end = next && next - p.time <= gap ? next : p.time + beat;
     if (run && run.healthy === p.healthy && run.end >= p.time) run.end = end;
     else { flush(); run = { healthy: p.healthy, start: p.time, end }; }
@@ -1024,7 +1054,9 @@ function drawChart() {
     let d = '', before = null;
     const drawnPoints = thin(points, Math.round(right - left), from, to), lineGap = Math.max(gap, 3 * (to - from) / (right - left));
     for (const p of drawnPoints) {
-      d += `${before && p.time - before.time <= lineGap ? 'L' : 'M'}${x(p.time).toFixed(1)} ${y(p.metric).toFixed(1)}`;
+      const joins = before && before.part === p.part && p.time - before.time <= lineGap;
+      // The empty step makes a point without neighbours show as a dot.
+      d += `${joins ? 'L' : 'M'}${x(p.time).toFixed(1)} ${y(p.metric).toFixed(1)}${joins ? '' : 'h0'}`;
       before = p;
     }
     const end = points.at(-1);
@@ -1032,28 +1064,28 @@ function drawChart() {
     // Labels at opposite ends, so two close limits stay readable.
     m.limits.forEach(({ value, word }, i) => svg.append(s('text', { class: 'limit-label', x: i ? right - 6 : left + 6, 'text-anchor': i ? 'end' : 'start', y: y(value) + (y(value) < top + 16 ? 15 : -6) }, `${word} ${withUnit(value, m.unit)}`)));
   }
-  const cross = s('line', { class: 'cross', y1: top, y2: strip + 18, visibility: 'hidden' });
+  const cross = s('line', { class: 'cross', y1: top, y2: health ? strip + 18 : bottom, visibility: 'hidden' });
   const spot = s('circle', { class: 'dot', r: 4, visibility: 'hidden' });
   svg.append(cross, spot);
 
   const tip = h('div', { class: 'tip', hidden: true });
   const show = (index, speak) => {
     const p = samples[index];
-    chart.hover = index;
+    host._hover = index;
     const px = x(p.time);
     cross.setAttribute('x1', px);
     cross.setAttribute('x2', px);
     cross.setAttribute('visibility', 'visible');
     if (p.metric != null) { spot.setAttribute('cx', px); spot.setAttribute('cy', y(p.metric)); }
     spot.setAttribute('visibility', p.metric != null ? 'visible' : 'hidden');
-    tip.replaceChildren(...[p.metric != null && h('strong', null, withUnit(p.metric, m.unit)), badge(p.healthy ? ['Healthy', 'ok'] : ['Unhealthy', 'bad']), !p.healthy && h('span', { class: 'why' }, p.detail), h('span', { class: 'muted' }, absolute(p.time))].filter(Boolean));
+    tip.replaceChildren(...[p.metric != null && h('strong', null, withUnit(p.metric, m.unit)), health && badge(p.healthy ? ['Healthy', 'ok'] : ['Unhealthy', 'bad']), health && !p.healthy && h('span', { class: 'why' }, p.detail), h('span', { class: 'muted' }, absolute(p.time))].filter(Boolean));
     tip.hidden = false;
     const w = tip.offsetWidth;
     tip.style.left = `${px + 12 + w > width ? Math.max(0, px - 12 - w) : px + 12}px`;
-    if (speak) announce(`${absolute(p.time)}: ${p.metric != null ? `${withUnit(p.metric, m.unit)}, ` : ''}${p.healthy ? 'healthy' : `unhealthy, ${p.detail}`}`);
+    if (speak) announce(`${absolute(p.time)}: ${[p.metric != null && withUnit(p.metric, m.unit), health && (p.healthy ? 'healthy' : `unhealthy, ${p.detail}`)].filter(Boolean).join(', ')}`);
   };
   const hide = () => {
-    chart.hover = null;
+    host._hover = null;
     tip.hidden = true;
     cross.setAttribute('visibility', 'hidden');
     spot.setAttribute('visibility', 'hidden');
@@ -1063,7 +1095,7 @@ function drawChart() {
     while (lo < hi) { const mid = (lo + hi) >> 1; if (samples[mid].time < t) lo = mid + 1; else hi = mid; }
     return lo && t - samples[lo - 1].time < samples[lo].time - t ? lo - 1 : lo;
   };
-  const label = `${hasLine ? `${m.title}, now ${withUnit(points.at(-1).metric, m.unit)}. ` : ''}${samples.some(p => !p.healthy) ? 'Some results were unhealthy.' : 'Every result was healthy.'} Use the left and right arrow keys to read values.`;
+  const label = `${hasLine ? `${m.title}, ${health ? 'now' : 'latest'} ${withUnit(points.at(-1).metric, m.unit)}. ` : ''}${!health ? '' : samples.some(p => !p.healthy) ? 'Some results were unhealthy. ' : 'Every result was healthy. '}Use the left and right arrow keys to read values.`;
   const onSamePlot = document.activeElement === $('.plot', host);
   const plot = h('div', { class: 'plot', tabindex: '0', role: 'group', 'aria-label': label }, svg, tip);
   plot.onpointermove = e => { const box = svg.getBoundingClientRect(); show(nearest(from + (e.clientX - box.left - left) / (right - left) * (to - from))); };
@@ -1072,21 +1104,21 @@ function drawChart() {
   plot.onblur = hide;
   plot.onkeydown = e => {
     // A step is about 1/60 of the range, so 7 days stays walkable.
-    const step = Math.max(1, Math.round(samples.length / 60)), at = chart.hover ?? samples.length - 1;
+    const step = Math.max(1, Math.round(samples.length / 60)), at = host._hover ?? samples.length - 1;
     const to = { ArrowLeft: at - step, ArrowRight: at + step, Home: 0, End: samples.length - 1 }[e.key];
     if (to != null) { e.preventDefault(); show(Math.max(0, Math.min(samples.length - 1, to)), true); }
     else if (e.key === 'Escape') hide();
   };
-  const hovered = chart.hover;
+  const hovered = host._hover;
   host.replaceChildren(
     hasLine ? h('p', { class: 'chart-title' }, m.title, m.unit && m.unit !== 'days' ? ` (${m.unit})` : '') : h('p', { class: 'chart-title' }, 'Healthy or not'),
     plot,
-    h('ul', { class: 'legend' }, h('li', null, h('span', { class: 'key up' }), 'Healthy'), h('li', null, h('span', { class: 'key down' }), 'Unhealthy'), h('li', { class: 'muted' }, 'Blank: not checked')));
+    health && h('ul', { class: 'legend' }, h('li', null, h('span', { class: 'key up' }), 'Healthy'), h('li', null, h('span', { class: 'key down' }), 'Unhealthy'), h('li', { class: 'muted' }, 'Blank: not checked')) || '');
   if (onSamePlot) plot.focus({ preventScroll: true });
   if (hovered != null && hovered < samples.length && (onSamePlot || host.matches(':hover'))) show(hovered);
-  else chart.hover = null;
+  else host._hover = null;
 }
-new ResizeObserver(() => drawChart()).observe($('#main'));
+new ResizeObserver(() => drawCharts()).observe($('#main'));
 
 /** The same data as text: at most 48 rows, each covering an equal slice of the range. */
 function sampleTable(samples, c) {
@@ -1105,6 +1137,281 @@ function sampleTable(samples, c) {
       h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'From'), value && h('th', { scope: 'col' }, `${m.title}, low to high`), h('th', { scope: 'col' }, 'State'))),
       h('tbody', null, line.map(([t, r]) => h('tr', { key: t }, h('td', null, new Date(t * 1000).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' })),
         value && h('td', null, r.high < r.low ? 'None' : r.high === r.low ? withUnit(r.low, m.unit) : `${num(r.low)} to ${withUnit(r.high, m.unit)}`), h('td', null, r.bad ? 'Unhealthy at some point' : 'Healthy')))))));
+}
+
+/* ---------- This server ---------- */
+
+/** Off by config: the menu entry goes, and the page itself says why. */
+const serverPageOn = () => state.settings?.config?.web?.server_page !== false;
+
+/** Refreshed on its own, slower rhythm: a new point only shows up now and then. */
+async function loadHistory(page) {
+  const { hours } = state, current = () => state.page === page && hours === state.hours && state.signedIn !== false;
+  page.historyAt = Date.now();
+  try {
+    const rows = await api('GET', `/server/history?hours=${hours}`);
+    if (!current()) return;
+    page.history = { hours, rows: rows.sort((a, b) => a.time - b.time) };
+    page.historyError = '';
+  } catch (e) {
+    if (!current()) return;
+    page.historyError = e.message;
+  }
+  render();
+}
+
+const size = mb => (mb == null ? 'unknown' : mb >= 1048576 ? `${num(mb / 1048576)} TB` : mb >= 1024 ? `${num(mb / 1024)} GB` : `${num(mb)} MB`);
+const share = (part, whole) => (whole > 0 && part != null ? Math.max(0, Math.min(100, part / whole * 100)) : null);
+const percent = v => (v == null ? 'Unknown' : `${v >= 10 ? Math.round(v) : +v.toFixed(1)}%`);
+/** Drawn as SVG, because the content policy forbids style attributes. The number beside it says the same. */
+const bar = v => v != null && s('svg', { class: 'bar', viewBox: '0 0 100 1', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, s('rect', { width: Math.max(0, Math.min(100, v)).toFixed(1), height: 1 }));
+
+const isWatched = w => w?.watched?.length > 0;
+const unwatched = w => !isWatched(w) && !!w?.add;
+
+/** Whether checks cover this, and if not, the command that changes that. `id` must be unique on the page. */
+function watchMark(w, id, name) {
+  if (isWatched(w)) {
+    const failing = w.watched.map(findCheck).find(c => c && ATTENTION.includes(c.phase));
+    return h('div', { class: 'watch' }, badge(['Watched', 'seen']), h('span', null, 'by ', w.watched.map((n, i) => [i > 0 && ', ', checkLink(n)])), failing && phaseBadge(failing));
+  }
+  if (!w?.add) return h('div', { class: 'watch' }, h('span', { class: 'muted' }, 'No check to suggest'));
+  const copied = state.page.copied === id;
+  return h('div', { class: 'watch' }, badge(['Not watched', 'unseen']),
+    h('span', { class: 'command' }, h('code', { id: `cmd-${id}` }, w.add),
+      button(['Copy', h('span', { class: 'sr' }, ` the command that watches ${name}`)], () => {
+        state.page.copied = id;
+        act('copy-command', 'Copying…', () => copyText(document.getElementById(`cmd-${id}`)), 'Copied. Run it in a terminal on this server.');
+      }, { cls: 'small' })),
+    copied && result('copy-command'));
+}
+
+/** Pairs each item with a key that stays the same between refreshes, also when two items look alike. */
+function withKeys(items, id) {
+  const seen = new Map();
+  return items.map(item => {
+    const base = id(item), n = seen.get(base) ?? 0;
+    seen.set(base, n + 1);
+    return [n ? `${base}#${n}` : base, item];
+  });
+}
+
+const SERVICE_STATES = { failed: ['Failed', 'bad'], running: ['Running', 'ok'], finished: ['Finished', 'ok'], stopped: ['Stopped', 'wait'] };
+const CONTAINER_STATES = { running: ['Running', 'ok'], restarting: ['Restarting', 'warn'], dead: ['Dead', 'bad'], paused: ['Paused', 'pause'], exited: ['Stopped', 'wait'], created: ['Not started', 'wait'] };
+const wordFor = (words, key) => (Object.hasOwn(words, key) ? words[key] : [key || 'Unknown', 'wait']);
+const containerBroken = c => ['dead', 'restarting'].includes(c.state) || /\(unhealthy\)/i.test(c.status ?? '');
+
+const filterWords = () => state.serverFilter.toLowerCase().split(/\s+/).filter(Boolean);
+/** Applies both filters, then puts broken items first, then unwatched ones. */
+function pick(items, text, broken = () => false) {
+  const words = filterWords(), rank = i => (broken(i) ? 0 : unwatched(i) ? 1 : 2);
+  return items.filter(i => {
+    if (state.onlyUnwatched && !unwatched(i)) return false;
+    const all = text(i).filter(Boolean).join(' ').toLowerCase();
+    return words.every(w => all.includes(w));
+  }).map((item, i) => [item, i]).sort(([a, i], [b, j]) => rank(a) - rank(b) || i - j).map(([item]) => item);
+}
+const filtering = () => state.onlyUnwatched || filterWords().length > 0;
+
+const things = (rows, label) => h('ul', { class: 'things', 'aria-label': label }, rows);
+const thing = (key, name, about, status, details, mark) => h('li', { key },
+  h('div', { class: 'who' }, h('strong', null, name), about && h('span', { class: 'muted' }, about)),
+  h('div', { class: 'status' }, status, details && h('span', { class: 'muted' }, details)),
+  mark);
+/** Joins the parts that exist with commas; parts may hold elements. */
+const joined = parts => parts.filter(Boolean).map((p, i) => [i > 0 && ', ', p]);
+
+/** One list of the page: what it is, what could not be read, and the rows or why there are none. */
+function thingSection(title, key, { items, note, intro, none, shown, body }) {
+  const coverable = items.filter(i => !i.system && (isWatched(i) || unwatched(i)));
+  return section(title, key,
+    h('p', { class: 'muted intro' }, intro),
+    note && h('p', { class: 'advice', key: 'note' }, h('strong', null, 'Not complete: '), note),
+    coverable.length > 0 && h('p', { key: 'sum' }, `${coverable.filter(isWatched).length} of ${coverable.length} watched.`),
+    shown.length ? body
+      : items.length && filtering() ? h('p', { class: 'muted', key: 'none' }, state.onlyUnwatched && !filterWords().length ? 'Nothing here is left unwatched.' : 'Nothing here matches the filter.')
+        : !note && h('p', { class: 'muted', key: 'none' }, none));
+}
+
+function servicesSection({ services, notes }) {
+  const failed = v => v.state === 'failed';
+  const shown = pick(services, v => [v.name, v.description, wordFor(SERVICE_STATES, v.state)[0], v.system && 'system'], failed);
+  // A text filter looks everywhere, so a match is never hidden in the folded part.
+  const folded = filterWords().length ? [] : shown.filter(v => v.system && !failed(v));
+  const row = ([key, v]) => thing(key, v.name, v.description !== v.name && v.description,
+    badge(wordFor(SERVICE_STATES, v.state)),
+    joined([v.since > 0 && ['for ', time(v.since, 'for')], v.state === 'running' && v.memory_mb != null && `${size(v.memory_mb)} memory`, v.system && 'part of the system']),
+    watchMark(v, `service-${key}`, v.name));
+  const rows = list => withKeys(list, v => v.name).map(row);
+  const open = shown.filter(v => !folded.includes(v));
+  return thingSection('Services', 'services', {
+    items: services, note: notes.services, shown, none: 'No services were found.',
+    intro: 'A service is a program that Linux starts and keeps running in the background, such as a web server.',
+    body: [
+      open.length > 0 ? things(rows(open), 'Services') : h('p', { class: 'muted', key: 'none' }, 'Only services that are part of the system are left, below.'),
+      folded.length > 0 && h('details', { key: 'system', class: 'plain' }, h('summary', null, `Show ${plural(folded.length, 'system service')}`),
+        h('p', { class: 'muted' }, 'Parts of Linux itself. They rarely need watching, so they do not count above.'),
+        things(rows(folded), 'System services')),
+    ],
+  });
+}
+
+function jobsSection({ jobs, notes }) {
+  const kind = j => (j.source === 'cron' ? 'Cron job' : j.source === 'timer' ? 'Timer' : j.source);
+  const shown = pick(jobs, j => [j.name, j.runs, j.user, j.schedule, kind(j)]);
+  return thingSection('Scheduled jobs', 'jobs', {
+    items: jobs, note: notes.jobs, shown, none: 'No scheduled jobs were found.',
+    intro: 'Commands that run by themselves at set times. Linux has two ways to do this: cron, and timers. Cron does not record when a job last ran. The command shown for an unwatched job also tells you the one line to add to that job.',
+    body: things(withKeys(shown, j => `${j.source} ${j.user} ${j.name}`).map(([key, j]) => thing(key, j.name,
+      joined([kind(j), j.runs && j.runs !== j.name && `runs ${j.runs}`, j.user && `as ${j.user}`]),
+      h('span', null, j.next ? ['Next run ', time(j.next, 'in')] : 'Next run not known'),
+      joined([j.last > 0 && ['last ran ', time(j.last)], j.schedule && h('code', null, j.schedule)]),
+      watchMark(j, `job-${key}`, j.name))), 'Scheduled jobs'),
+  });
+}
+
+const PROGRAMS = 10;
+function programsSection({ programs, notes, usage }) {
+  const shown = pick(programs, p => [p.name, p.user]), all = filterWords().length > 0;
+  const table = (list, label) => h('div', { class: 'scroll all' }, h('table', { class: 'programs', 'aria-label': label },
+    h('thead', null, h('tr', null, ['Program', 'User', 'CPU', 'Memory'].map(t => h('th', { scope: 'col' }, t)))),
+    h('tbody', null, withKeys(list, p => `${p.user} ${p.name}`).map(([key, p]) => h('tr', { key },
+      h('td', null, h('strong', null, p.name), p.count > 1 && h('span', { class: 'muted' }, ` ${p.count} running`)),
+      h('td', null, p.user), h('td', null, percent(p.cpu)), h('td', null, size(p.memory_mb)))))));
+  return thingSection('Programs', 'programs', {
+    items: programs, note: notes.programs, shown, none: 'No programs were found.',
+    intro: `What is running right now, busiest first. 100% CPU means one full processor core${usage.cores > 1 ? `, and this server has ${usage.cores}` : ''}. To watch a program, watch the service it belongs to.`,
+    body: [
+      table(all ? shown : shown.slice(0, PROGRAMS), 'Programs'),
+      !all && shown.length > PROGRAMS && h('details', { key: 'more', class: 'plain' }, h('summary', null, `Show ${shown.length - PROGRAMS} more`), table(shown.slice(PROGRAMS), 'More programs')),
+    ],
+  });
+}
+
+function containersSection({ containers, notes }) {
+  const shown = pick(containers, c => [c.name, c.image, wordFor(CONTAINER_STATES, c.state)[0], c.status], containerBroken);
+  return thingSection('Containers', 'containers', {
+    items: containers, note: notes.containers, shown, none: 'There are no containers on this server.',
+    intro: 'A container is a program packed together with everything it needs, usually run by Docker.',
+    body: things(withKeys(shown, c => c.name).map(([key, c]) => thing(key, c.name, c.image,
+      badge(c.state === 'running' && containerBroken(c) ? ['Unhealthy', 'bad'] : wordFor(CONTAINER_STATES, c.state)), c.status,
+      watchMark(c, `container-${key}`, c.name))), 'Containers'),
+  });
+}
+
+function portsSection({ ports, notes }) {
+  const shown = pick(ports, p => [String(p.port), p.program, p.address, p.public ? 'public reachable from other machines' : 'only from this server']);
+  return thingSection('Open ports', 'ports', {
+    items: ports, note: notes.ports, shown, none: 'No program is waiting for connections.',
+    intro: 'A port is a numbered door where a program waits for connections. A public one also listens to other machines, not only to this server itself.',
+    body: things(withKeys(shown, p => `${p.port} ${p.address} ${p.program}`).map(([key, p]) => thing(key, `Port ${p.port}`, p.program || 'Program not known',
+      p.public ? h('span', null, h('strong', null, 'Public: '), 'reachable from other machines unless a firewall blocks it') : 'Only from this server',
+      ['listens on ', h('code', null, p.address)],
+      watchMark(p, `port-${key}`, `port ${p.port}`))), 'Open ports'),
+  });
+}
+
+const gauge = (key, title, value, used, about, mark) => h('li', { key },
+  h('h3', null, title), h('p', { class: 'figure' }, value, used >= 90 && badge(['Almost full', 'warn'])), bar(used), about && h('p', { class: 'muted' }, about), mark);
+
+const LANES = 4;
+function usageSection({ usage: u }) {
+  const memory = u.memory ?? {}, swap = u.swap ?? {}, inUse = memory.total_mb - memory.available_mb;
+  const [one, five, fifteen] = u.load ?? [];
+  const lane = ([key, n]) => h('p', { key }, h('strong', null, n.name), ' ', h('span', { class: 'lane' }, `${n.rx_mbps == null ? 'unknown' : num(n.rx_mbps)} in, ${n.tx_mbps == null ? 'unknown' : num(n.tx_mbps)} out`));
+  const lanes = withKeys(u.network ?? [], n => n.name).map(lane);
+  return section('How busy it is', 'usage',
+    h('ul', { class: 'gauges' },
+      h('li', { key: 'cpu' }, h('h3', null, 'Processor (CPU)'), h('p', { class: 'figure' }, percent(u.cpu)), bar(u.cpu),
+        u.cores > 0 && h('p', { class: 'muted' }, u.cores === 1 ? 'Of its one core' : `Of all ${u.cores} cores together`), watchMark(u.cpu_watch, 'cpu', 'the processor')),
+      gauge('memory', 'Memory (RAM)', percent(share(inUse, memory.total_mb)), share(inUse, memory.total_mb),
+        memory.total_mb > 0 && `${size(inUse)} of ${size(memory.total_mb)} in use, ${size(memory.available_mb)} available`, watchMark(u.memory_watch, 'memory', 'the memory')),
+      swap.total_mb > 0
+        ? h('li', { key: 'swap' }, h('h3', null, 'Swap'), h('p', { class: 'figure' }, percent(share(swap.used_mb, swap.total_mb))), bar(share(swap.used_mb, swap.total_mb)),
+          h('p', { class: 'muted' }, `${size(swap.used_mb)} of ${size(swap.total_mb)}. Disk space used when memory runs short.`), watchMark(u.swap_watch, 'swap', 'the swap space'))
+        : h('li', { key: 'no-swap' }, h('h3', null, 'Swap'), h('p', { class: 'figure' }, 'None'), h('p', { class: 'muted' }, 'No disk space is set aside for when memory runs short.')),
+      withKeys(u.disks ?? [], d => d.path).map(([key, d]) => gauge(`disk-${key}`, `Disk ${d.path}`, percent(d.used_percent), d.used_percent,
+        `${size(d.available_mb)} free of ${size(d.total_mb)}`, watchMark(d, `disk-${key}`, `disk ${d.path}`))),
+      h('li', { key: 'load' }, h('h3', null, 'Load'), h('p', { class: 'figure' }, one == null ? 'Unknown' : num(one)), bar(share(one, u.cores)),
+        one != null && h('p', { class: 'muted' }, `Tasks running or waiting, on average over 1 minute. 5 minutes: ${num(five)}, 15 minutes: ${num(fifteen)}. More than ${u.cores} for long means tasks have to wait.`)),
+      h('li', { key: 'network' }, h('h3', null, 'Network'), lanes.length ? [h('p', { class: 'muted' }, 'In Mbit/s, received and sent'), lanes.slice(0, LANES),
+        lanes.length > LANES && h('details', { key: 'more', class: 'plain' }, h('summary', null, `Show ${lanes.length - LANES} more`), lanes.slice(LANES))]
+        : h('p', { class: 'muted' }, 'No network connections were found.'))),
+    h('p', { class: 'muted intro' }, 'Memory “in use” is the total minus what is still available. Linux fills spare memory with copies of files to be faster, and gives it back when a program needs it, so that part counts as available.'));
+}
+
+/* Figures over time */
+
+const LINES = [
+  ['cpu', 'Processor used', '%'], ['memory', 'Memory in use', '%'], ['disk', 'Disk space used', '%'], ['swap', 'Swap used', '%'],
+  ['rx', 'Network received', 'Mbit/s'], ['tx', 'Network sent', 'Mbit/s'],
+];
+/** One figure as chart points. The line breaks where a value is missing. */
+function linePoints(rows, key) {
+  let part = 0;
+  return rows.flatMap(p => (p[key] == null ? (part++, []) : [{ time: p.time, metric: p[key], part }]));
+}
+function historySection() {
+  const { history: past, historyError } = state.page;
+  const lines = past ? LINES.filter(([key]) => past.rows.some(p => p[key] != null)) : [];
+  return section('Over time', 'history', rangeTabs(() => loadHistory(state.page)),
+    historyError && h('p', { class: 'result err', key: 'error' }, h('strong', null, 'Could not load the graphs: '), historyError, ' ', h('button', { type: 'button', class: 'link', onclick: () => loadHistory(state.page) }, 'Try again')),
+    !past ? !historyError && h('p', { class: 'muted', key: 'wait' }, 'Loading…')
+      : !lines.length ? h('p', { class: 'muted', key: 'none' }, 'No figures in this time range yet. They are recorded while the agent runs.')
+        : [h('div', { class: 'charts', key: 'charts' }, lines.map(([key]) => h('div', { key, id: `chart-${key}`, class: 'chart', own: true }))),
+          h('p', { class: 'muted', key: 'gaps' }, 'A gap in a line means nothing was recorded then, usually because the agent was not running.'),
+          historyTable(past, lines)]);
+}
+function historyTable({ rows, hours }, lines) {
+  const slice = hours * 3600 / 24, slots = new Map();
+  for (const p of rows) {
+    const k = Math.floor(p.time / slice) * slice, top = slots.get(k) ?? {};
+    for (const [key] of lines) if (p[key] != null) top[key] = Math.max(top[key] ?? -Infinity, p[key]);
+    slots.set(k, top);
+  }
+  return h('details', { key: 'table', class: 'plain' }, h('summary', null, 'Show as a table'),
+    h('div', { class: 'scroll', tabindex: '0', role: 'region', 'aria-label': 'Table of figures over time' }, h('table', null,
+      h('caption', { class: 'muted' }, 'The highest value in each period'),
+      h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'From'), lines.map(([, title]) => h('th', { scope: 'col' }, title)))),
+      h('tbody', null, [...slots].reverse().map(([t, top]) => h('tr', { key: t }, h('td', null, new Date(t * 1000).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' })),
+        lines.map(([key, , unit]) => h('td', null, top[key] == null ? 'None' : withUnit(top[key], unit)))))))));
+}
+
+/** One sentence on what is covered, leaving out parts of the system and what no check can watch. */
+function coverage({ services, usage, notes }) {
+  const countable = [...services.filter(v => !v.system), ...(usage.disks ?? [])].filter(i => isWatched(i) || unwatched(i));
+  const seen = countable.filter(isWatched).length, partly = notes.services ? ' Not every service could be read, so there may be more.' : '';
+  if (!countable.length) return `No services or disks worth watching were found here.${partly}`;
+  return `Sentinel watches ${seen === countable.length ? (seen === 1 ? 'the only' : `all ${seen}`) : `${seen} of ${countable.length}`} ${countable.length === 1 ? 'service or disk' : 'services and disks'} here.${partly}`;
+}
+
+function serverFilterBar(data) {
+  const left = [...data.services, ...data.jobs, ...data.containers, ...data.ports].filter(i => !i.system && unwatched(i)).length;
+  return h('div', { class: 'filter', key: 'filter', role: 'search', 'aria-label': 'Filter the lists below' },
+    h('label', { for: 'server-filter' }, 'Filter the lists'),
+    h('input', { id: 'server-filter', type: 'search', value: state.serverFilter, autocomplete: 'off', oninput: e => { state.serverFilter = e.target.value; render(); } }),
+    h('label', { class: 'choice' }, h('input', { type: 'checkbox', checked: state.onlyUnwatched, onchange: e => { state.onlyUnwatched = e.target.checked; render(); } }), h('span', null, `Only what is not watched (${left})`)));
+}
+
+function viewServer() {
+  const { data: raw, missing } = state.page;
+  if (missing) return [h('h1', null, 'This server'), h('p', null, 'This page is turned off. To see what runs on this server here, set ', h('code', null, 'web.server_page'), ' to ', h('code', null, 'true'), ' in the config file.')];
+  if (!raw) return [h('h1', null, 'This server'), state.page.error ? pageStatus(false) : h('p', { class: 'muted', key: 'page-loading', role: 'status' }, 'Looking at what is on this server. The first time can take a few seconds…')];
+  const data = { ...raw, notes: raw.notes ?? {} };
+  for (const k of ['services', 'jobs', 'programs', 'containers', 'ports']) data[k] ??= [];
+  data.usage ??= {};
+  return [
+    h('h1', null, 'This server'),
+    h('p', { class: 'lead' }, h('strong', null, data.host)),
+    h('p', null, joined([data.os, data.kernel && `Linux ${data.kernel}`, data.uptime != null && ['up for ', time(data.collected_at - data.uptime, 'for')]])),
+    h('p', { class: 'lead' }, coverage(data)),
+    h('p', { class: 'muted' }, 'You can only look here; nothing on this page changes the server. Updated ', time(data.collected_at), '.'),
+    pageStatus(true),
+    usageSection(data),
+    historySection(),
+    section('What is on it', 'lists', h('p', { class: 'muted' }, '“Not watched” means Sentinel does not tell you if it breaks. To change that, run the command next to it in a terminal on this server.'), serverFilterBar(data)),
+    servicesSection(data), jobsSection(data), !state.onlyUnwatched && programsSection(data), containersSection(data), portsSection(data),
+  ];
 }
 
 /* ---------- Activity ---------- */
@@ -1344,13 +1651,13 @@ function addServerForm() {
 function viewServers() {
   const { data, missing, added } = state.page;
   if (missing || !state.overview.hub) {
-    return [h('h1', null, 'Servers'), h('p', null, 'This dashboard shows only its own server. To show others here too, set ', h('code', null, 'web.hub'), ' to ', h('code', null, 'true'), ' in the config file.')];
+    return [h('h1', null, 'Other servers'), h('p', null, 'This dashboard shows only its own server. To show others here too, set ', h('code', null, 'web.hub'), ' to ', h('code', null, 'true'), ' in the config file.')];
   }
   const silent = data?.filter(v => v.last_seen && !v.online).length;
   const troubled = data?.filter(v => v.online && v.checks.some(c => ATTENTION.includes(c.phase))).length;
   const words = [silent && `${plural(silent, 'server')} went silent`, troubled && `${plural(troubled, 'server')} with problems`].filter(Boolean).join(', ');
   return [
-    h('h1', null, 'Servers'),
+    h('h1', null, 'Other servers'),
     data?.length > 0 && h('p', { key: 'sum' }, words ? `${words}, out of ${data.length}.` : data.every(v => v.online) ? 'All servers report, and none has a problem.' : 'No problems reported.'),
     h('p', { class: 'muted' }, 'Other servers that report to this one. You can look at them here; change them on their own dashboard.'),
     pageStatus(data),
@@ -1463,6 +1770,7 @@ function connectionRows(config) {
   return [
     ['Watchdog', watchdog ? `On. Calls an outside service every ${goWords(watchdog.interval)}, so it can warn you if this whole server goes down.` : 'Off. Nobody is told if this whole server goes down.'],
     ['Reports to', hub ? `${hub.url}, every ${goWords(hub.interval)}` : 'No other dashboard'],
+    ['Page about this server', web.server_page === false ? ['Off. To turn it on, set ', h('code', null, 'web.server_page'), ' to ', h('code', null, 'true'), '.'] : ['On. ', h('a', { href: '#/server' }, 'See this server')]],
     ['Shows other servers', web.hub ? ['Yes. ', h('a', { href: '#/servers' }, 'See the servers')] : 'No'],
     ['Public status page', page?.enabled ? ['On, anyone who can reach this address can read it. ', page.checks?.length ? `Shows ${page.checks.join(', ')}. ` : 'No checks are chosen for it. ', open('/status', 'Open it')] : 'Off'],
     ['Prometheus metrics', web.metrics ? ['On, for signed-in clients. ', open('/metrics', 'Open them')] : 'Off'],
@@ -1517,7 +1825,7 @@ function viewSettings() {
 }
 
 const VIEWS = {
-  overview: viewOverview, servers: viewServers, check: viewCheck, activity: viewActivity, maintenance: viewMaintenance, settings: viewSettings,
+  overview: viewOverview, server: viewServer, servers: viewServers, check: viewCheck, activity: viewActivity, maintenance: viewMaintenance, settings: viewSettings,
   missing: () => [h('h1', null, 'Page not found'), h('p', null, h('a', { href: '#/' }, 'Go to the overview'))],
 };
 
