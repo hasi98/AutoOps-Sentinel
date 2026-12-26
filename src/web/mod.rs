@@ -1,11 +1,16 @@
 //! Dashboard and JSON API. See docs/api.md.
 mod api;
 mod auth;
+mod metrics;
+mod servers;
+mod status;
 pub mod users;
+pub(crate) use auth::{hash, hex, random_hex};
 
 use crate::{
     alert::Alerter,
     config::Config,
+    model::{AuditEntry, FixResult, now},
     store::{Store, create_private_dir},
 };
 use anyhow::{Context, Result, ensure};
@@ -87,7 +92,30 @@ fn create_token(dir: &Path, path: &Path) -> Result<()> {
 
 /// All routes, ready to serve or to call in tests.
 pub fn router(app: App, token: String) -> Router {
-    let auth = Arc::new(auth::Auth::new(&token, app.cfg.web.secure_cookie));
+    let cfg = app.cfg.clone();
+    let auth = Arc::new(auth::Auth::new(
+        &token,
+        cfg.web.secure_cookie,
+        app.store.clone(),
+    ));
+    let mut public = Router::new();
+    if cfg.web.hub {
+        public = public.merge(servers::reports(app.store.clone()));
+    }
+    let store = app.store.clone();
+    let api = api::Api::new(app);
+    if cfg.web.status_page.enabled {
+        public = public.merge(status::routes(api.clone()));
+    }
+    let mut signed_in = api::routes(api.clone()).merge(users::routes(auth.clone()));
+    if cfg.web.hub {
+        signed_in = signed_in.merge(servers::routes(store));
+    }
+    if cfg.web.metrics {
+        signed_in = signed_in.merge(metrics::routes(api.clone()));
+    }
+    let signed_in =
+        signed_in.route_layer(middleware::from_fn_with_state(auth.clone(), auth::require));
     let asset = |kind: &'static str, body: &'static str| {
         get(move || async move {
             (
@@ -100,7 +128,9 @@ pub fn router(app: App, token: String) -> Router {
         })
     };
     Router::new()
-        .merge(api::routes(app, auth.clone()))
+        .merge(signed_in)
+        .merge(public)
+        .merge(api::heartbeats(api))
         .merge(auth::routes(auth))
         .route(
             "/",
@@ -153,8 +183,10 @@ pub async fn serve(app: App, stop: impl Future<Output = ()> + Send + 'static) ->
 }
 
 async fn security_headers(request: Request, next: Next) -> Response {
-    let cacheable =
-        !request.uri().path().starts_with("/api") && !request.uri().path().starts_with("/ping");
+    let path = request.uri().path();
+    let cacheable = !["/api", "/ping", "/metrics"]
+        .iter()
+        .any(|private| path.starts_with(private));
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     let csp = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -174,6 +206,39 @@ async fn security_headers(request: Request, next: Next) -> Response {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
+}
+
+/// Letters, digits, dots, dashes and underscores, so a name is safe in a URL, a log and a terminal.
+/// The first is a letter or digit, so it is neither "." nor taken for a flag.
+pub(crate) fn valid_name(name: &str, max: usize) -> bool {
+    name.len() <= max
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
+}
+
+/// Records what an operator did. `check` is empty when it covers all of them or is about none.
+pub(crate) fn audit(
+    store: &Store,
+    actor: &str,
+    check: &str,
+    action: &str,
+    output: String,
+) -> Result<()> {
+    store.add_audit(&AuditEntry {
+        id: 0,
+        time: now(),
+        check: check.into(),
+        action: action.into(),
+        level: 0,
+        attempt: 0,
+        result: FixResult::Succeeded,
+        output,
+        duration_ms: 0,
+        actor: actor.into(),
+    })?;
+    Ok(())
 }
 
 /// The data behind these locks stays valid if a handler panics.

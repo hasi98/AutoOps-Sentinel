@@ -1,5 +1,5 @@
 //! Handlers for everything behind the sign-in, and the heartbeat endpoint.
-use super::{App, Error, auth, lock};
+use super::{App, Error, audit, auth, auth::Caller, lock};
 use crate::{
     alert,
     config::{Common, Kind},
@@ -8,13 +8,12 @@ use crate::{
     remediate,
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{
         Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
     http::StatusCode,
-    middleware,
     routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -39,10 +38,10 @@ type Params<T> = std::result::Result<Query<T>, QueryRejection>;
 type Id = std::result::Result<Path<i64>, PathRejection>;
 type Name = std::result::Result<Path<String>, PathRejection>;
 
-struct Inner {
-    app: App,
+pub struct Inner {
+    pub app: App,
     host: String,
-    checks: Vec<(Common, Kind)>,
+    pub checks: Vec<(Common, Kind)>,
     /// Hashed token and check name.
     heartbeats: Vec<(auth::Hash, String)>,
     uptime: Mutex<Option<(Instant, HashMap<String, f64>)>>,
@@ -50,7 +49,7 @@ struct Inner {
 }
 
 #[derive(Clone)]
-struct Api(Arc<Inner>);
+pub struct Api(Arc<Inner>);
 
 impl Deref for Api {
     type Target = Inner;
@@ -59,10 +58,9 @@ impl Deref for Api {
     }
 }
 
-/// Everything here needs sign-in, except the heartbeat route, whose secret is the token in its path.
-pub fn routes(app: App, auth: Arc<auth::Auth>) -> Router {
-    let api = Api::new(app);
-    let signed_in = Router::new()
+/// Everything here needs sign-in.
+pub fn routes(api: Api) -> Router {
+    Router::new()
         .route("/api/overview", get(overview))
         .route("/api/checks/{name}", get(check))
         .route("/api/checks/{name}/run", post(run_check))
@@ -70,20 +68,24 @@ pub fn routes(app: App, auth: Arc<auth::Auth>) -> Router {
         .route("/api/checks/{name}/diagnose", post(diagnose))
         .route("/api/alerts", get(alerts))
         .route("/api/alerts/test", post(test_alerts))
-        .route("/api/audit", get(audit))
+        .route("/api/audit", get(audit_entries))
         .route("/api/approvals", get(approvals))
         .route("/api/approvals/{id}", post(decide))
         .route("/api/maintenance", get(windows).post(pause))
         .route("/api/maintenance/{id}", delete(resume))
         .route("/api/settings", get(settings))
-        .route_layer(middleware::from_fn_with_state(auth, auth::require));
-    signed_in
+        .with_state(api)
+}
+
+/// The secret is the token in the path.
+pub fn heartbeats(api: Api) -> Router {
+    Router::new()
         .route("/ping/{token}", get(ping).post(ping))
         .with_state(api)
 }
 
 impl Api {
-    fn new(app: App) -> Self {
+    pub fn new(app: App) -> Self {
         let checks = app.cfg.checks();
         let heartbeats = checks
             .iter()
@@ -94,7 +96,7 @@ impl Api {
             .collect();
         Self(Arc::new(Inner {
             app,
-            host: host(),
+            host: crate::hub::host(),
             checks,
             heartbeats,
             uptime: Mutex::default(),
@@ -126,7 +128,8 @@ impl Api {
         }
     }
 
-    fn uptimes(&self) -> Result<HashMap<String, f64>> {
+    /// By check, for those with samples in the last 24 hours.
+    pub fn uptimes(&self) -> Result<HashMap<String, f64>> {
         let mut cache = lock(&self.uptime);
         if let Some((read, uptime)) = &*cache
             && read.elapsed() < UPTIME_CACHE
@@ -143,42 +146,20 @@ impl Api {
         Ok(uptime)
     }
 
-    /// Records what an operator did. `check` is empty when it covers all of them, as in the CLI.
-    fn log_action(&self, check: &str, action: &str, output: String) -> Result<()> {
-        self.app.store.add_audit(&AuditEntry {
-            id: 0,
-            time: now(),
-            check: check.into(),
-            action: action.into(),
-            level: 0,
-            attempt: 0,
-            result: FixResult::Succeeded,
-            output,
-            duration_ms: 0,
-            actor: "web".into(),
-        })?;
+    fn log_action(&self, by: &Caller, check: &str, action: &str, output: String) -> Result<()> {
+        audit(&self.app.store, &by.actor(), check, action, output)?;
         Ok(())
     }
 
-    fn log_window(&self, action: &str, window: &Maintenance) -> Result<()> {
+    fn log_window(&self, by: &Caller, action: &str, window: &Maintenance) -> Result<()> {
         if window.checks.is_empty() {
-            return self.log_action("", action, window.reason.clone());
+            return self.log_action(by, "", action, window.reason.clone());
         }
         window
             .checks
             .iter()
-            .try_for_each(|check| self.log_action(check, action, window.reason.clone()))
+            .try_for_each(|check| self.log_action(by, check, action, window.reason.clone()))
     }
-}
-
-fn host() -> String {
-    #[cfg(unix)]
-    let name = nix::unistd::gethostname()
-        .ok()
-        .and_then(|name| name.into_string().ok());
-    #[cfg(not(unix))]
-    let name = std::env::var("COMPUTERNAME").ok();
-    name.unwrap_or_else(|| "unknown".into())
 }
 
 #[derive(Serialize)]
@@ -191,13 +172,26 @@ struct CheckView {
 }
 
 #[derive(Default, Serialize)]
-struct Counts {
+pub struct Counts {
     healthy: u32,
     failing: u32,
     unhealthy: u32,
     awaiting_approval: u32,
     gave_up: u32,
     pending: u32,
+}
+
+impl Counts {
+    pub fn add(&mut self, phase: Phase) {
+        *match phase {
+            Phase::Healthy => &mut self.healthy,
+            Phase::Failing => &mut self.failing,
+            Phase::Unhealthy => &mut self.unhealthy,
+            Phase::AwaitingApproval => &mut self.awaiting_approval,
+            Phase::GaveUp => &mut self.gave_up,
+            Phase::Pending => &mut self.pending,
+        } += 1;
+    }
 }
 
 async fn overview(State(api): State<Api>) -> Result<Json<Value>> {
@@ -215,14 +209,7 @@ async fn overview(State(api): State<Api>) -> Result<Json<Value>> {
         .map(|check| {
             let name = &check.0.name;
             let view = api.view(check, states.remove(name), uptimes.get(name).copied());
-            *match view.state.phase {
-                Phase::Healthy => &mut counts.healthy,
-                Phase::Failing => &mut counts.failing,
-                Phase::Unhealthy => &mut counts.unhealthy,
-                Phase::AwaitingApproval => &mut counts.awaiting_approval,
-                Phase::GaveUp => &mut counts.gave_up,
-                Phase::Pending => &mut counts.pending,
-            } += 1;
+            counts.add(view.state.phase);
             view
         })
         .collect();
@@ -232,6 +219,7 @@ async fn overview(State(api): State<Api>) -> Result<Json<Value>> {
         "now": now(),
         "dry_run": api.app.dry_run,
         "ai_enabled": api.app.cfg.ai.enabled,
+        "hub": api.app.cfg.web.hub,
         "last_run": checks.iter().map(|view| view.state.last_run).max().unwrap_or(0),
         "counts": counts,
         "checks": checks,
@@ -289,23 +277,32 @@ fn check_config(api: &Api, name: &str) -> Result<Value> {
         .unwrap_or_default())
 }
 
-async fn run_check(State(api): State<Api>, name: Name) -> Result<StatusCode> {
-    request(&api, name?.0, "run", Request::RunNow)
+async fn run_check(
+    State(api): State<Api>,
+    Extension(by): Extension<Caller>,
+    name: Name,
+) -> Result<StatusCode> {
+    request(&api, &by, name?.0, "run", Request::RunNow)
 }
 
-async fn reset_check(State(api): State<Api>, name: Name) -> Result<StatusCode> {
-    request(&api, name?.0, "reset", Request::Reset)
+async fn reset_check(
+    State(api): State<Api>,
+    Extension(by): Extension<Caller>,
+    name: Name,
+) -> Result<StatusCode> {
+    request(&api, &by, name?.0, "reset", Request::Reset)
 }
 
 fn request(
     api: &Api,
+    by: &Caller,
     name: String,
     action: &str,
     request: fn(String) -> Request,
 ) -> Result<StatusCode> {
     api.find(&name)?;
     api.app.store.add_request(&request(name.clone()))?;
-    api.log_action(&name, action, String::new())?;
+    api.log_action(by, &name, action, String::new())?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -369,7 +366,10 @@ async fn test_alerts(State(api): State<Api>) -> Json<Value> {
 }
 
 /// Entries of checks that left the config stay readable, so the name is not validated.
-async fn audit(State(api): State<Api>, page: Params<Page>) -> Result<Json<Vec<AuditEntry>>> {
+async fn audit_entries(
+    State(api): State<Api>,
+    page: Params<Page>,
+) -> Result<Json<Vec<AuditEntry>>> {
     let page = page?;
     Ok(Json(api.app.store.audit(
         page.check.as_deref(),
@@ -387,10 +387,15 @@ struct Decision {
     approve: bool,
 }
 
-async fn decide(State(api): State<Api>, id: Id, body: Body<Decision>) -> Result<Json<Approval>> {
+async fn decide(
+    State(api): State<Api>,
+    Extension(by): Extension<Caller>,
+    id: Id,
+    body: Body<Decision>,
+) -> Result<Json<Approval>> {
     let (Path(id), Json(decision)) = (id?, body?);
     let store = &api.app.store;
-    if let Some(approval) = store.decide_approval(id, decision.approve, "web")? {
+    if let Some(approval) = store.decide_approval(id, decision.approve, &by.actor())? {
         return Ok(Json(approval));
     }
     Err(match store.approval(id)? {
@@ -417,7 +422,11 @@ struct Pause {
     starts_at: Option<i64>,
 }
 
-async fn pause(State(api): State<Api>, body: Body<Pause>) -> Result<Json<Maintenance>> {
+async fn pause(
+    State(api): State<Api>,
+    Extension(by): Extension<Caller>,
+    body: Body<Pause>,
+) -> Result<Json<Maintenance>> {
     let Json(Pause {
         reason,
         mut checks,
@@ -448,13 +457,17 @@ async fn pause(State(api): State<Api>, body: Body<Pause>) -> Result<Json<Mainten
         &checks,
         starts_at,
         starts_at + minutes * 60,
-        "web",
+        &by.actor(),
     )?;
-    api.log_window("pause", &window)?;
+    api.log_window(&by, "pause", &window)?;
     Ok(Json(window))
 }
 
-async fn resume(State(api): State<Api>, id: Id) -> Result<StatusCode> {
+async fn resume(
+    State(api): State<Api>,
+    Extension(by): Extension<Caller>,
+    id: Id,
+) -> Result<StatusCode> {
     let Path(id) = id?;
     let store = &api.app.store;
     let window = store
@@ -462,7 +475,7 @@ async fn resume(State(api): State<Api>, id: Id) -> Result<StatusCode> {
         .into_iter()
         .find(|window| window.id == id);
     match window {
-        Some(window) if store.end_maintenance(id)? => api.log_window("resume", &window)?,
+        Some(window) if store.end_maintenance(id)? => api.log_window(&by, "resume", &window)?,
         _ => {
             return Err(Error::new(
                 StatusCode::NOT_FOUND,

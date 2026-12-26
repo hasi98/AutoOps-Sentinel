@@ -434,7 +434,7 @@ fn show<T: Serialize, const N: usize>(
 }
 
 /// Every column but the last is padded; cells are cut to one short line.
-fn table<const N: usize>(header: [&str; N], rows: Vec<[String; N]>) -> String {
+pub(crate) fn table<const N: usize>(header: [&str; N], rows: Vec<[String; N]>) -> String {
     const MAX: usize = 80;
     let clean = |cell: String| {
         // Command output may hold terminal escape sequences.
@@ -481,7 +481,7 @@ fn text(value: &impl Serialize) -> String {
         .unwrap_or_default()
 }
 
-fn when(time: i64) -> String {
+pub(crate) fn when(time: i64) -> String {
     match chrono::DateTime::from_timestamp(time, 0) {
         Some(utc) if time > 0 => utc
             .with_timezone(&chrono::Local)
