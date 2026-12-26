@@ -99,7 +99,10 @@ const FORMATS = {
 /** A time that keeps itself current; hover shows the exact moment. */
 function time(t, format = 'ago') {
   if (!t) return 'never';
-  return h('time', { datetime: new Date(t * 1000).toISOString(), title: absolute(t), 'data-t': t, 'data-f': format }, FORMATS[format](t));
+  const date = new Date(t * 1000);
+  // Reports from other servers can hold any number, and toISOString throws on impossible dates.
+  if (isNaN(date)) return 'an unknown time';
+  return h('time', { datetime: date.toISOString(), title: absolute(t), 'data-t': t, 'data-f': format }, FORMATS[format](t));
 }
 function tickTimes() {
   for (const el of document.querySelectorAll('time[data-t]')) {
@@ -125,8 +128,12 @@ const duration = ms => (ms < 1000 ? `${ms} ms` : ms < 60000 ? `${(ms / 1000).toF
 const KINDS = {
   disk: 'Disk space', memory: 'Memory', load: 'System load', systemd: 'Service', http: 'Web address', tcp: 'Network port',
   tls: 'Certificate', process: 'Process', container: 'Container', smart: 'Disk health', heartbeat: 'Scheduled job', command: 'Custom command',
+  cpu: 'Processor', swap: 'Swap space', inode: 'File count (inodes)', network: 'Network traffic', temperature: 'Temperature', gpu: 'Graphics card',
+  ping: 'Ping', dns: 'Domain name lookup', database: 'Database', log: 'Log messages', login: 'Failed sign-ins', file: 'File changes',
 };
-/** What each kind measures, its unit, and which config key limits it. */
+/** Kinds in reports from other servers can be any text, even "constructor". */
+const kindName = kind => (Object.hasOwn(KINDS, kind) ? KINDS[kind] : kind);
+/** What each kind measures, its unit, and which config key limits it, with a word for it. A kind can have several limits. */
 const METRICS = {
   disk: ['Disk space used', '%', 'max_used_percent', 'Limit'],
   memory: ['Memory available', 'MB', 'min_available_mb', 'Minimum'],
@@ -136,7 +143,20 @@ const METRICS = {
   tls: ['Days until the certificate expires', 'days', 'min_days_left', 'Minimum'],
   process: ['Processes running', '', 'min_count', 'Minimum'],
   smart: ['Disk temperature', '°C'],
+  cpu: ['Processor used', '%', 'max_used_percent', 'Limit'],
+  swap: ['Swap used', '%', 'max_used_percent', 'Limit'],
+  inode: ['Inodes used', '%', 'max_used_percent', 'Limit'],
+  network: ['Traffic, busier direction', 'Mbit/s', 'max_rx_mbps', 'Receive limit', 'max_tx_mbps', 'Send limit'],
+  temperature: ['Temperature', '°C', 'max_celsius', 'Limit'],
+  gpu: ['Graphics card temperature', '°C', 'max_celsius', 'Limit'],
+  ping: ['Reply time', 'ms', 'max_ms', 'Limit'],
+  dns: ['Lookup time', 'ms'],
+  database: ['Response time', 'ms'],
+  log: ['Matching lines', '', 'max_matches', 'Limit'],
+  login: ['Failed sign-ins', '', 'max_failures', 'Limit'],
 };
+/** Kinds that count things, so their axis has no fractions. */
+const COUNTED = ['process', 'log', 'login'];
 const PHASES = {
   healthy: ['Healthy', 'ok'],
   failing: ['Failing', 'warn'],
@@ -163,6 +183,11 @@ const ALERTS = {
   approval_needed: ['Approval needed', 'ask'],
   gave_up: ['Gave up', 'stop'],
   recovered: ['Recovered', 'ok'],
+  forecast: ['Filling up', 'warn'],
+  anomaly: ['Unusual value', 'warn'],
+  server_silent: ['Server silent', 'bad'],
+  summary: ['Daily summary', 'wait'],
+  group: ['Several alerts', 'wait'],
   test: ['Test', 'wait'],
 };
 /** One distinct shape per state, so colour is never the only signal. */
@@ -195,13 +220,14 @@ function explain(c, levels, config) {
         limit ? `Nothing is done until it fails ${plural(limit, 'time')} in a row.` : 'It must keep failing before anything is done.'];
     }
     case 'awaiting_approval':
-      return [`The next fix${place} waits for your approval.`];
+      return [`The next fix${place} waits for ${isAdmin() ? 'your' : 'an admin’s'} approval.`];
     case 'gave_up':
       // The first try count is only the whole story when there was no second level.
-      return [c.level > 0 ? 'Gave up. No fixes are left to try.' : c.attempts ? `Gave up after ${c.attempts === 1 ? '1 try' : `${c.attempts} tries`}.` : 'Gave up, because the fix was not approved.', ' Fix it by hand, then reset.'];
+      return [c.level > 0 ? 'Gave up. No fixes are left to try.' : c.attempts ? `Gave up after ${c.attempts === 1 ? '1 try' : `${c.attempts} tries`}.` : 'Gave up, because the fix was not approved.', c.kind === 'file' ? ' If the change was expected, accept the new content.' : ' Fix it by hand, then reset.'];
     default: {
       const since = ['Failing for ', time(c.since, 'for'), '. '];
       if (c.maintenance) return [...since, 'Fixes are paused.'];
+      if (c.kind === 'file' && !c.has_fix) return [...since, 'If the change was expected, accept the new content. If not, find out who made it.'];
       if (!c.has_fix) return [...since, 'No automatic fix is set up, so fix this one by hand.'];
       if (dry) return [...since, 'Dry run is on, so the fix is not really run.'];
       const tried = c.attempts ? `Tried a fix ${plural(c.attempts, 'time')}${place}. ` : c.level ? `Moved on to a stronger fix${place}. ` : '';
@@ -212,9 +238,20 @@ function explain(c, levels, config) {
 
 /* ---------- State ---------- */
 
+/** Browsers can refuse storage, and nothing here depends on it. */
+function recall(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function remember(key, value) {
+  try { localStorage.setItem(key, value); } catch { /* only a convenience */ }
+}
+
 const state = {
   signedIn: null, // null until the first answer
   loginNote: '',
+  loginWith: recall('sign-in-with') === 'account' ? 'account' : 'token',
+  demoted: false, // the role changed to viewer while this page was open
+  me: null, // { name, role }; the token has an empty name
   overview: null,
   settings: null,
   fetchedAt: 0, // browser time of the last good overview
@@ -223,13 +260,17 @@ const state = {
   hours: 24,
   filter: '',
   acts: {}, // action key -> { status: 'pending'|'ok'|'err', text, since }
-  confirm: 0, // approval id awaiting its second click
+  confirm: 0, // approval id, or key of a confirmable(), awaiting its second click
   confirmAt: 0,
   decided: {}, // approval id -> approval decided here, kept on screen until you leave
   form: { duration: '60', scope: 'all' },
   page: {}, // data of the current page
 };
 let route = { name: 'overview' };
+
+/** The server decides; this only keeps buttons that would be refused off the page. */
+const isAdmin = () => state.me?.role === 'admin';
+const viewOnly = text => !isAdmin() && h('p', { class: 'muted', key: 'view-only' }, text);
 
 const enc = encodeURIComponent;
 const checkHref = name => `#/check/${enc(name)}`;
@@ -256,6 +297,15 @@ async function api(method, path, body, timeout = 20000) {
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { /* not JSON: handled below */ }
   if (res.status === 401 && path !== '/login') signedOut(state.signedIn ? 'Your session ended. Sign in again.' : '');
+  if (res.status === 403) {
+    // The role may have changed since the page loaded.
+    api('GET', '/me').then(me => {
+      if (isAdmin() && me.role !== 'admin') state.demoted = true;
+      state.me = me;
+      render();
+    }, () => {});
+    throw new ApiError(403, isAdmin() ? `The server did not allow this${data?.error ? `: ${data.error}` : '.'}` : 'Your account can only look, not change anything. Ask an admin to do this.');
+  }
   if (!res.ok) throw new ApiError(res.status, data?.error || `The server answered with error ${res.status}.`);
   if (method === 'GET' && data === null) throw new ApiError(res.status, 'The server sent an answer this page does not understand.');
   return data;
@@ -263,9 +313,9 @@ async function api(method, path, body, timeout = 20000) {
 
 function signedOut(note) {
   clearTimeout(pollTimer);
-  Object.assign(state, { signedIn: false, loginNote: note, overview: null, settings: null, error: '', acts: {}, confirm: 0, decided: {}, page: {}, filter: '' });
+  Object.assign(state, { signedIn: false, loginNote: note, me: null, demoted: false, overview: null, settings: null, error: '', acts: {}, confirm: 0, decided: {}, page: {}, filter: '' });
   render();
-  $('#token')?.focus();
+  $('.sign-in input')?.focus();
 }
 
 const announce = text => {
@@ -307,6 +357,30 @@ const button = (label, onclick, { key, cls = '', id, off = false } = {}) => {
   return h('button', { type: 'button', class: cls, id, key: id, 'aria-disabled': waiting || off ? 'true' : null, 'aria-busy': waiting ? 'true' : null, onclick: () => { if (!waiting && !off) onclick(); } }, label);
 };
 
+/** A button that asks before it acts. `run` starts only on the second click. */
+function confirmable(label, { key, question, yes, working, run }) {
+  const focus = id => document.getElementById(id)?.focus();
+  const waiting = busy(key);
+  if (state.confirm !== key && !waiting) {
+    return button(label, () => { state.confirm = key; state.confirmAt = Date.now(); render(); focus(`yes-${key}`); }, { id: `ask-${key}` });
+  }
+  return h('div', { class: 'confirm', key: `confirm-${key}` },
+    h('p', null, question),
+    h('div', { class: 'row' },
+      // The pause stops a double-click on the first button from landing on this one.
+      button(waiting ? working : yes, () => { if (Date.now() - state.confirmAt > 600) run(); }, { key, cls: 'primary', id: `yes-${key}` }),
+      button('Cancel', () => { state.confirm = 0; render(); focus(`ask-${key}`); }, { id: `no-${key}`, off: waiting })));
+}
+/** Runs a confirmed action; on failure the first button comes back, with the reason below it. */
+async function confirmed(key, working, run, done) {
+  const ok = await act(key, working, run, done);
+  if (state.confirm === key) state.confirm = 0;
+  if (state.signedIn === false) return false;
+  render();
+  if (!ok) document.getElementById(`ask-${key}`)?.focus();
+  return ok;
+}
+
 /* ---------- Polling ---------- */
 
 const POLL = 5000;
@@ -323,6 +397,7 @@ async function poll() {
   polling = true;
   let wait = POLL;
   try {
+    if (!state.me) state.me = await api('GET', '/me');
     const data = await api('GET', '/overview');
     skew = data.now - Date.now() / 1000;
     if (state.signedIn === null) state.signedIn = true;
@@ -360,7 +435,7 @@ function parseRoute() {
     if (!name) return { name: 'overview' };
     if (name === 'check' && rest[0]) return { name, check: decodeURIComponent(rest.join('/')) };
     if (name === 'activity') return { name, tab: rest[0] === 'fixes' ? 'fixes' : 'alerts', check: new URLSearchParams(query).get('check') ?? '' };
-    if (name === 'maintenance' || name === 'settings') return { name };
+    if (name === 'maintenance' || name === 'settings' || name === 'servers') return { name };
   } catch { /* badly encoded address */ }
   return { name: 'missing' };
 }
@@ -376,6 +451,7 @@ function navigate(first) {
   route = parseRoute();
   state.page = {};
   state.confirm = 0;
+  state.demoted = false;
   state.form = { duration: '60', scope: 'all' };
   state.decided = {};
   for (const k of Object.keys(state.acts)) if (state.acts[k].status !== 'pending') delete state.acts[k];
@@ -421,10 +497,19 @@ async function loadPage() {
       const data = await api('GET', '/maintenance');
       if (!current()) return;
       page.data = data;
+    } else if (route.name === 'servers') {
+      const data = await api('GET', '/servers');
+      if (!current()) return;
+      page.data = data.sort((a, b) => a.name.localeCompare(b.name));
     } else if (route.name === 'settings') {
       const data = await api('GET', '/settings');
       if (!current()) return;
       state.settings = data;
+      // On the first load the role is not known yet; refreshPage() asks again once it is.
+      if (isAdmin()) {
+        page.users = await api('GET', '/users');
+        if (!current()) return;
+      }
     }
     page.error = '';
     page.missing = false;
@@ -448,22 +533,23 @@ function refreshPage() {
   const age = Date.now() - (state.page.loadedAt ?? 0);
   if (route.name === 'check') {
     if (signature(route.check) !== state.page.seen || age > (state.hours > 24 ? 60000 : 15000)) loadPage();
-  } else if (route.name === 'activity' || route.name === 'maintenance') {
+  } else if (['activity', 'maintenance', 'servers'].includes(route.name)) {
     if (age > 14000) loadPage();
-  } else if (route.name === 'settings' && state.page.error) loadPage();
+  } else if (route.name === 'settings' && (state.page.error || (isAdmin() && !state.page.users))) loadPage();
 }
 
 /* ---------- Shell ---------- */
 
-const NAV = [['#/', 'Overview', ['overview', 'check']], ['#/activity/alerts', 'Activity', ['activity']], ['#/maintenance', 'Maintenance', ['maintenance']], ['#/settings', 'Settings', ['settings']]];
+const NAV = [['#/', 'Overview', ['overview', 'check']], ['#/servers', 'Servers', ['servers']], ['#/activity/alerts', 'Activity', ['activity']], ['#/maintenance', 'Maintenance', ['maintenance']], ['#/settings', 'Settings', ['settings']]];
 
 function viewHeader() {
   const o = state.overview;
   const waiting = o?.pending_approvals.length;
   return [
     h('div', { class: 'brand' }, h('strong', null, o?.host || 'AutoOps Sentinel'),
-      h('span', { class: 'muted' }, state.error ? 'Not connected' : o ? (o.last_run ? ['Last check ', time(o.last_run)] : 'No checks have run yet') : 'Connecting…')),
-    h('nav', { 'aria-label': 'Main' }, NAV.map(([href, label, names]) =>
+      h('span', { class: 'muted' }, state.error ? 'Not connected' : o ? (o.last_run ? ['Last check ', time(o.last_run)] : 'No checks have run yet') : 'Connecting…'),
+      state.me && h('span', { class: 'muted' }, state.me.name ? `Signed in as ${state.me.name}${isAdmin() ? '' : ' (view only)'}` : 'Signed in with the access token')),
+    h('nav', { 'aria-label': 'Main' }, NAV.filter(([, label]) => label !== 'Servers' || o?.hub).map(([href, label, names]) =>
       h('a', { href, 'aria-current': names.includes(route.name) ? 'page' : null }, label,
         label === 'Overview' && waiting ? h('span', { class: 'count', title: 'Fixes waiting for approval' }, String(waiting), h('span', { class: 'sr' }, ' waiting for approval')) : null))),
   ];
@@ -484,6 +570,7 @@ function viewBanners() {
         '. The agent may be stuck or stopped. On the server, run ', h('code', null, 'sudo systemctl status autoops-sentinel'), '.'));
     }
   }
+  if (state.demoted) out.push(banner('warn', 'demoted', h('strong', null, 'Your account can now only look. '), 'An admin changed its role, so your last action was not done.'));
   if (o?.dry_run) out.push(banner('wait', 'dry', h('strong', null, 'Dry run is on. '), 'Problems are found and logged, but no fix is really run.'));
   return out;
 }
@@ -502,7 +589,7 @@ function render() {
   if (focused?.isConnected && focused !== document.activeElement) focused.focus({ preventScroll: true });
   drawChart();
   const o = state.overview;
-  const title = signIn ? 'Sign in' : route.name === 'check' ? route.check : { overview: 'Overview', activity: 'Activity', maintenance: 'Maintenance', settings: 'Settings' }[route.name] ?? 'Not found';
+  const title = signIn ? 'Sign in' : route.name === 'check' ? route.check : { overview: 'Overview', servers: 'Servers', activity: 'Activity', maintenance: 'Maintenance', settings: 'Settings' }[route.name] ?? 'Not found';
   document.title = `${o?.pending_approvals.length ? `(${o.pending_approvals.length}) ` : ''}${title} · ${o?.host || 'AutoOps Sentinel'}`;
 }
 
@@ -515,53 +602,77 @@ function pageStatus(ready) {
   if (state.page.error) return h('p', { class: 'result err', key: 'page-error' }, h('strong', null, 'Could not load this page: '), state.page.error, ' ', h('button', { type: 'button', class: 'link', onclick: () => loadPage() }, 'Try again'));
   return ready ? null : h('p', { class: 'muted', key: 'page-loading' }, 'Loading…');
 }
-const section = (title, key, ...children) => h('section', { key, 'aria-labelledby': `h-${key}` }, h('h2', { id: `h-${key}` }, title), children);
+const section = (title, key, ...children) => h('section', { key, 'aria-labelledby': `h-${key}` }, h('h2', { id: `h-${key}`, tabindex: '-1' }, title), children);
 
 /* ---------- Sign in ---------- */
 
 function viewSignIn() {
-  const pending = busy('login');
+  const pending = busy('login'), account = state.loginWith === 'account';
+  const choose = mode => {
+    if (state.loginWith === mode || busy('login')) return;
+    state.loginWith = mode;
+    delete state.acts.login;
+    render();
+  };
   return h('form', {
+    novalidate: true,
     onsubmit: async e => {
       e.preventDefault();
       if (busy('login')) return;
-      const token = $('#token').value.trim();
-      if (!token) { $('#token').focus(); return; }
+      const fields = [...e.target.querySelectorAll('input')];
+      const empty = fields.find(f => !f.value.trim());
+      if (empty) { empty.focus(); return; }
       state.loginNote = '';
-      const ok = await signIn(token);
+      const ok = await signIn(account ? { username: fields[0].value.trim(), password: fields[1].value } : { token: fields[0].value.trim() });
       if (ok) $('#main').focus({ preventScroll: true });
-      else { $('#token')?.focus(); $('#token')?.select(); }
+      else {
+        const last = [...document.querySelectorAll('.sign-in input')].at(-1);
+        last?.focus();
+        last?.select();
+      }
     },
   },
   h('h1', null, 'Sign in to AutoOps Sentinel'),
   state.loginNote && h('p', { class: 'result', key: 'note' }, state.loginNote),
-  h('label', { for: 'token' }, 'Access token'),
-  h('input', { id: 'token', type: 'password', autocomplete: 'current-password', spellcheck: 'false', autocapitalize: 'none', required: true, 'aria-describedby': 'token-hint' }),
-  h('p', { id: 'token-hint', class: 'muted' }, 'To see the token, run this on the server: ', h('code', null, 'sudo autoops-sentinel token')),
-  h('button', { class: 'primary', 'aria-disabled': pending ? 'true' : null }, pending ? 'Signing in…' : 'Sign in'),
+  h('div', { class: 'tabs', role: 'group', 'aria-label': 'Sign in with' }, [['token', 'Access token'], ['account', 'Account']].map(([mode, label]) =>
+    h('button', { type: 'button', 'aria-pressed': String(state.loginWith === mode), onclick: () => choose(mode) }, label))),
+  // Keyed, so what was typed as a password never ends up in the other form.
+  account
+    ? h('div', { class: 'fields', key: 'account' },
+      h('label', { for: 'username' }, 'Name'),
+      h('input', { id: 'username', autocomplete: 'username', spellcheck: 'false', autocapitalize: 'none', required: true }),
+      h('label', { for: 'password' }, 'Password'),
+      h('input', { id: 'password', type: 'password', autocomplete: 'current-password', required: true, 'aria-describedby': 'account-hint' }),
+      h('p', { id: 'account-hint', class: 'muted' }, 'No account yet? An admin can add one under Settings, or you can sign in with the access token.'))
+    : h('div', { class: 'fields', key: 'token' },
+      h('label', { for: 'token' }, 'Access token'),
+      h('input', { id: 'token', type: 'password', autocomplete: 'current-password', spellcheck: 'false', autocapitalize: 'none', required: true, 'aria-describedby': 'token-hint' }),
+      h('p', { id: 'token-hint', class: 'muted' }, 'To see the token, run this on the server: ', h('code', null, 'sudo autoops-sentinel token'))),
+  h('button', { class: 'primary', key: 'submit', 'aria-disabled': pending ? 'true' : null }, pending ? 'Signing in…' : 'Sign in'),
   !pending && result('login'));
 }
 
 /** Kept apart from act(), which ignores results while signed out. */
-async function signIn(token) {
+async function signIn(proof) {
   state.acts.login = { status: 'pending', text: 'Signing in…' };
   render();
   try {
-    await api('POST', '/login', { token });
+    await api('POST', '/login', proof);
   } catch (e) {
-    const text = e.status === 401 ? 'That token is not right. Copy it again and check for missing characters.'
+    const text = e.status === 401 ? (proof.token ? 'That token is not right. Copy it again and check for missing characters.' : 'That name and password do not match.')
       : e.status === 429 ? 'Too many tries. Wait a few minutes, then try again.' : e.message;
     state.acts.login = { status: 'err', text };
     render();
     announce(text);
     return false;
   }
+  remember('sign-in-with', state.loginWith);
   delete state.acts.login;
   state.signedIn = null;
   render();
   await poll();
   if (state.signedIn === false) {
-    state.loginNote = 'The token was right, but the browser did not keep the session. If you set web.secure_cookie, open this page over HTTPS.';
+    state.loginNote = 'That was right, but the browser did not keep the session. If you set web.secure_cookie, open this page over HTTPS.';
     render();
     return false;
   }
@@ -597,7 +708,7 @@ function approvalItem(a, onCheckPage) {
   const expired = a.expires_at <= now();
   const confirming = state.confirm === a.id;
   const waiting = busy(key);
-  const actions = decided || expired ? null : confirming
+  const actions = decided || expired ? null : !isAdmin() ? viewOnly('Only an admin can approve or deny this.') : confirming
     ? h('div', { class: 'confirm', key: 'confirm' },
       h('p', null, h('strong', null, `Run ${a.actions.length === 1 ? 'this command' : `these ${a.actions.length} commands`} as root now?`), ' Root can change anything on the server, and this cannot be undone here.'),
       h('div', { class: 'row' },
@@ -608,7 +719,7 @@ function approvalItem(a, onCheckPage) {
       button('Approve…', () => { state.confirm = a.id; state.confirmAt = Date.now(); render(); $(`#yes-${a.id}`)?.focus(); }, { cls: 'primary', id: `approve-${a.id}`, off: waiting }),
       button(waiting ? 'Denying…' : 'Deny', () => decide(a, false), { key, id: `deny-${a.id}` }));
   return h('article', { class: `approval ${decided || expired ? 'closed' : ''}`, key, id: key, tabindex: '-1', 'aria-label': `Approval for ${a.check}` },
-    h('h3', null, onCheckPage ? 'This fix needs your approval' : checkLink(a.check)),
+    h('h3', null, onCheckPage ? (isAdmin() ? 'This fix needs your approval' : 'This fix is waiting for approval') : checkLink(a.check)),
     h('p', null, a.detail),
     h('p', { class: 'muted' }, `Level ${a.level + 1} fix. Asked `, time(a.requested_at), '. ',
       decided ? null : expired ? 'This request has expired. A new one is made if the check still fails.' : ['Expires ', time(a.expires_at, 'in'), '.']),
@@ -627,6 +738,7 @@ const uptime = c => (c.uptime_24h == null ? 'No history yet' : `${(Math.floor(c.
 const paused = c => c.maintenance != null && h('span', { class: 'state pause' }, icon('pause'), h('span', null, `Paused: ${c.maintenance}`));
 
 function headline(checks, attention, approvals) {
+  if (approvals && !isAdmin()) return approvals === 1 ? 'One fix is waiting for approval' : `${approvals} fixes are waiting for approval`;
   if (approvals) return approvals === 1 ? 'One fix needs your approval' : `${approvals} fixes need your approval`;
   if (attention) return attention === 1 ? '1 check needs attention' : `${attention} checks need attention`;
   if (checks.some(c => c.phase === 'pending')) return checks.every(c => c.phase === 'pending') ? 'Waiting for the first results' : 'No problems so far';
@@ -653,13 +765,13 @@ function viewOverview() {
   const counts = Object.entries(PHASES).map(([k, [label, tone]]) => [checks.filter(c => c.phase === k).length, label, tone]).filter(([n]) => n);
   const words = state.filter.toLowerCase().split(/\s+/).filter(Boolean);
   const shown = checks.filter(c => {
-    const text = [c.name, KINDS[c.kind] ?? c.kind, c.kind, c.detail, PHASES[c.phase]?.[0], c.maintenance != null && `paused ${c.maintenance}`].join(' ').toLowerCase();
+    const text = [c.name, kindName(c.kind), c.kind, c.detail, PHASES[c.phase]?.[0], c.maintenance != null && `paused ${c.maintenance}`].join(' ').toLowerCase();
     return words.every(w => text.includes(w));
   });
   return [
     h('h1', null, headline(checks, attention.length, open)),
     h('ul', { class: 'counts', 'aria-label': 'Checks by state' }, counts.map(([n, label, tone]) => h('li', { key: label }, badge([`${n} ${label.toLowerCase()}`, tone])))),
-    approvals.length > 0 && section(open ? 'Waiting for your approval' : 'Just decided', 'approvals', approvals.map(a => approvalItem(a))),
+    approvals.length > 0 && section(open ? (isAdmin() ? 'Waiting for your approval' : 'Waiting for approval') : 'Just decided', 'approvals', approvals.map(a => approvalItem(a))),
     listed.length > 0 && section('Needs attention', 'attention', h('ul', { class: 'attention' }, listed.map(c =>
       h('li', { key: c.name }, h('div', { class: 'line' }, h('h3', null, checkLink(c.name)), phaseBadge(c), paused(c)),
         h('p', null, c.detail), h('p', { class: 'muted' }, explain(c)))))),
@@ -668,7 +780,7 @@ function viewOverview() {
         h('input', { id: 'filter', type: 'search', value: state.filter, autocomplete: 'off', oninput: e => { state.filter = e.target.value; render(); } }),
         h('span', { class: 'muted', role: 'status' }, words.length ? `${shown.length} of ${checks.length}` : plural(checks.length, 'check'))),
       shown.length ? h('ul', { class: 'checks' }, shown.map(c => h('li', { key: c.name },
-        h('div', { class: 'who' }, checkLink(c.name), h('span', { class: 'muted' }, KINDS[c.kind] ?? c.kind)),
+        h('div', { class: 'who' }, checkLink(c.name), h('span', { class: 'muted' }, kindName(c.kind))),
         h('div', null, phaseBadge(c), paused(c)),
         h('div', { class: 'detail' }, c.detail || 'No result yet'),
         h('div', { class: 'up muted', title: 'Share of checks that were healthy in the last 24 hours' }, uptime(c)))))
@@ -683,13 +795,37 @@ const CONFIG_WORDS = {
   path: 'Folder', max_used_percent: 'Unhealthy above (% used)', min_available_mb: 'Unhealthy below (MB available)', max_load_1: 'Unhealthy above (load)', service: 'Service',
   url: 'Address', expect_status: 'Accepted status codes', contains: 'Page must contain', timeout: 'Timeout', host: 'Host', port: 'Port', min_days_left: 'Unhealthy below (days left)',
   process: 'Process name', cmdline: 'Command line', min_count: 'Processes needed', container: 'Container', device: 'Device', period: 'Expected every', grace: 'Extra time allowed', command: 'Command',
+  interface: 'Network interface', max_rx_mbps: 'Unhealthy above (Mbit/s received)', max_tx_mbps: 'Unhealthy above (Mbit/s sent)',
+  sensor: 'Sensor', max_celsius: 'Unhealthy above (°C)', max_memory_percent: 'Unhealthy above (% of its memory)', max_ms: 'Unhealthy above (ms)',
+  expect: 'Must answer with', engine: 'Database type', file: 'Log file', pattern: 'Text to look for', max_matches: 'Unhealthy above (matches)', max_failures: 'Unhealthy above (failed sign-ins)', within: 'Counted over the last',
+  forecast_days: 'Early warning', anomaly: 'Unusual values', depends_on: 'Depends on',
   severity: 'Importance', fail_threshold: 'Failures in a row before acting', backoff: 'Wait between tries',
 };
-const DURATIONS = new Set(['timeout', 'period', 'grace', 'backoff', 'interval', 'command_timeout', 'alert_cooldown', 'approval_ttl']);
-function configRows(config) {
-  const flat = { ...config, ...config.common, ...config.spec };
-  return Object.entries(CONFIG_WORDS).filter(([k]) => flat[k] != null && flat[k] !== '' && !(Array.isArray(flat[k]) && !flat[k].length))
-    .map(([k, label]) => [label, k === 'severity' ? SEVERITY[flat[k]] ?? flat[k] : k === 'backoff' ? `${goWords(flat[k])}, doubling after each failed try` : DURATIONS.has(k) ? goWords(flat[k]) : [flat[k]].flat().join(', ')]);
+/** Where a key means something else for one kind. */
+const KIND_WORDS = {
+  file: { path: 'File' },
+  dns: { host: 'Name to look up' },
+  log: { service: 'Log of service' },
+  gpu: { max_used_percent: 'Unhealthy above (% busy)' },
+};
+const ENGINES = { postgres: 'PostgreSQL', mysql: 'MySQL or MariaDB', redis: 'Redis' };
+const DURATIONS = new Set(['timeout', 'period', 'grace', 'backoff', 'within']);
+function configValue(k, v) {
+  switch (k) {
+    case 'severity': return SEVERITY[v] ?? v;
+    case 'backoff': return `${goWords(v)}, doubling after each failed try`;
+    case 'engine': return ENGINES[v] ?? v;
+    case 'forecast_days': return `Alerts when the disk will be full within ${plural(v, 'day')} at its recent growth`;
+    case 'anomaly': return 'Also alerts when the value is far from its usual range';
+    case 'depends_on': return [v.map((name, i) => [i > 0 && ', ', checkLink(name)]), '. While one of these is failing, this check neither runs fixes nor alerts.'];
+    default: return DURATIONS.has(k) ? goWords(v) : [v].flat().join(', ');
+  }
+}
+function configRows(config, kind) {
+  const flat = { ...config, ...config?.common, ...config?.spec };
+  // These are off, or the usual, when 0 or false.
+  const unset = k => flat[k] == null || flat[k] === '' || flat[k] === false || (['port', 'forecast_days'].includes(k) && !flat[k]) || (Array.isArray(flat[k]) && !flat[k].length);
+  return Object.entries(CONFIG_WORDS).filter(([k]) => !unset(k)).map(([k, label]) => [KIND_WORDS[kind]?.[k] ?? label, configValue(k, flat[k])]);
 }
 const facts = rows => h('dl', { class: 'facts' }, rows.map(([k, v]) => [h('dt', null, k), h('dd', null, v)]));
 
@@ -706,21 +842,32 @@ function viewCheck() {
   const levels = data?.levels, broken = c.phase !== 'healthy' && c.phase !== 'pending';
   const used = c.level > 0 || c.attempts > 0 || c.phase === 'gave_up';
   const formKey = `pause-${c.name}`;
+  // For a file check, reset also accepts the new content, so it is never offered under another name.
+  const isFile = c.kind === 'file';
+  const blockers = broken ? (data?.config?.depends_on ?? []).filter(n => ATTENTION.includes(findCheck(n)?.phase)) : [];
   return [
     crumb,
     h('h1', null, c.name),
-    h('p', { class: 'line' }, phaseBadge(c), h('span', { class: 'muted' }, KINDS[c.kind] ?? c.kind)),
+    h('p', { class: 'line' }, phaseBadge(c), h('span', { class: 'muted' }, kindName(c.kind))),
     h('div', { class: 'summary' },
       c.detail && h('p', { class: 'lead' }, c.detail),
-      h('p', null, explain(c, levels, data?.config)),
+      blockers.length === 0 ? h('p', null, explain(c, levels, data?.config)) : h('p', { key: 'blocked' }, 'Failing. Fixes and alerts wait, because this check depends on ', blockers.map((n, i) => [i > 0 && ', ', checkLink(n)]), ', which is failing too.'),
       c.maintenance != null && h('p', { class: 'line' }, paused(c), h('span', null, 'It is still checked, but fixes and alerts are off. ', h('a', { href: '#/maintenance' }, 'See maintenance'))),
       c.last_run > 0 && h('p', { class: 'muted' }, 'Last checked ', time(c.last_run), '. ', c.uptime_24h != null && `${uptime(c)} over 24 hours.`)),
-    h('div', { class: 'row', key: 'actions' },
-      button('Run now', () => request(c, 'run', 'Asking the agent to run this check…', 'Asked. The new result shows here in a moment.'), { key: `run-${c.name}`, id: 'run' }),
-      c.has_fix && button('Reset fixes', () => request(c, 'reset', 'Resetting…', 'Reset. If the check still fails, fixing starts again from the first level.'), { key: `reset-${c.name}`, id: 'reset' })),
-    c.has_fix && used && h('p', { class: 'muted', key: 'reset-hint' }, 'Reset fixes forgets past tries, so the agent starts again with the first fix.'),
+    viewOnly('You can look, but only an admin can run, reset or pause this check.'),
+    isAdmin() && [
+      h('div', { class: 'row', key: 'actions' },
+        button('Run now', () => request(c, 'run', 'Asking the agent to run this check…', 'Asked. The new result shows here in a moment.'), { key: `run-${c.name}`, id: 'run' }),
+        c.has_fix && !isFile && button('Reset fixes', () => request(c, 'reset', 'Resetting…', 'Reset. If the check still fails, fixing starts again from the first level.'), { key: `reset-${c.name}`, id: 'reset' }),
+        isFile && broken && confirmable('Accept the new content…', {
+          key: `reset-${c.name}`, yes: 'Yes, accept it', working: 'Accepting…',
+          question: [h('strong', null, 'Accept the file as it is now? '), 'From then on, this content counts as the right one. Look at the file first if you did not expect the change.'],
+          run: () => confirmed(`reset-${c.name}`, 'Accepting the new content…', () => api('POST', `/checks/${enc(c.name)}/reset`), 'Accepted. The check turns healthy after its next run.').then(ok => { if (ok) { $('#run')?.focus(); pollSoon(); } }),
+        })),
+      c.has_fix && !isFile && used && h('p', { class: 'muted', key: 'reset-hint' }, 'Reset fixes forgets past tries, so the agent starts again with the first fix.'),
+    ],
     result(`run-${c.name}`), result(`reset-${c.name}`),
-    h('details', { key: 'pause', class: 'plain' }, h('summary', null, 'Pause this check'), pauseForm(formKey, c.name)),
+    isAdmin() && h('details', { key: 'pause', class: 'plain' }, h('summary', null, 'Pause this check'), pauseForm(formKey, c.name)),
     pageStatus(data),
     approvalsFor(c.name).map(a => approvalItem(a, true)),
     data && [
@@ -729,10 +876,10 @@ function viewCheck() {
           h('button', { type: 'button', 'aria-pressed': String(state.hours === n), onclick: () => { if (state.hours !== n) { state.hours = n; render(); loadPage(); } } }, label))),
         data.samples.length ? [h('div', { key: 'chart', id: 'chart', own: true }), sampleTable(data.samples, c)] : h('p', { class: 'muted', key: 'none' }, 'No results in this time range yet.')),
       section('What the agent does when this fails', 'levels', viewLevels(c, levels)),
-      (state.overview.ai_enabled || data.diagnoses.length > 0) && section('AI diagnosis', 'ai', viewDiagnoses(c, data.diagnoses, broken)),
+      ((state.overview.ai_enabled && isAdmin()) || data.diagnoses.length > 0) && section('AI diagnosis', 'ai', viewDiagnoses(c, data.diagnoses, broken)),
       section('Recent fixes', 'fixes',
         data.audit.length ? [auditList(data.audit, false), h('p', null, h('a', { href: `#/activity/fixes?check=${enc(c.name)}` }, 'See all fixes for this check'))] : h('p', { class: 'muted' }, 'No fix has been needed.')),
-      section('Settings of this check', 'config', facts(configRows(data.config)), h('p', { class: 'muted' }, 'To change these, edit the config file on the server and restart the agent.')),
+      section('Settings of this check', 'config', facts(configRows(data.config, c.kind)), h('p', { class: 'muted' }, 'To change these, edit the config file on the server and restart the agent.')),
     ],
   ];
 }
@@ -743,7 +890,7 @@ function viewLevels(c, levels) {
   return h('ol', { class: 'levels' }, levels.map((l, i) => {
     const current = active && c.level === i;
     return h('li', { 'aria-current': current ? 'step' : null },
-      h('p', null, h('strong', null, `Level ${i + 1}`), ': ', l.attempts ? `up to ${l.attempts === 1 ? '1 try' : `${l.attempts} tries`}` : 'no limit on tries', l.approval && ', needs your approval',
+      h('p', null, h('strong', null, `Level ${i + 1}`), ': ', l.attempts ? `up to ${l.attempts === 1 ? '1 try' : `${l.attempts} tries`}` : 'no limit on tries', l.approval && `, needs ${isAdmin() ? 'your' : 'an admin’s'} approval`,
         current && h('span', { class: 'here' }, c.attempts ? `Now here, ${l.attempts ? `${c.attempts} of ${l.attempts}` : c.attempts} tried` : 'Now here')),
       commands(l.steps));
   }));
@@ -751,9 +898,9 @@ function viewLevels(c, levels) {
 
 function viewDiagnoses(c, list, broken) {
   const key = `diagnose-${c.name}`;
-  const on = state.overview.ai_enabled;
+  const on = state.overview.ai_enabled && isAdmin();
   return [
-    h('p', { class: 'muted' }, on ? 'Sends this check’s details and recent logs to the Claude API and shows what it suggests. This can take a minute.' : 'AI diagnosis is off now. These are older answers.'),
+    h('p', { class: 'muted' }, !isAdmin() ? 'Only an admin can ask for a new answer.' : on ? 'Sends this check’s details and recent logs to the Claude API and shows what it suggests. This can take a minute.' : 'AI diagnosis is off now. These are older answers.'),
     on && button(busy(key) ? 'Working…' : list.length ? 'Ask again' : broken ? 'Find the likely cause' : 'Ask for an analysis', () => {
       const page = state.page;
       act(key, 'Asking Claude…', () => api('POST', `/checks/${enc(c.name)}/diagnose`, undefined, 240000), d => {
@@ -777,11 +924,13 @@ function viewDiagnoses(c, list, broken) {
 const metricOf = (c, config) => {
   if (c.kind === 'heartbeat') {
     const [unit, size] = heartbeatScale(config);
-    return { title: 'Time since the last ping', unit, limit: (goSeconds(config.period) + goSeconds(config.grace)) / size, limitWord: 'Limit' };
+    return { title: 'Time since the last ping', unit, limits: [{ value: (goSeconds(config.period) + goSeconds(config.grace)) / size, word: 'Limit' }] };
   }
-  const [title, unit = '', limitKey, limitWord] = METRICS[c.kind] ?? ['Value', ''];
-  const flat = { ...config, ...config?.spec };
-  return { title, unit, limit: limitKey && flat[limitKey] != null ? +flat[limitKey] : null, limitWord };
+  const [title, unit = '', ...keys] = METRICS[c.kind] ?? ['Value', ''];
+  const flat = { ...config, ...config?.spec }, limits = [];
+  for (let i = 0; i < keys.length; i += 2) if (flat[keys[i]] != null) limits.push({ value: +flat[keys[i]], word: keys[i + 1] });
+  if (limits.length === 2 && limits[0].value === limits[1].value) limits.splice(0, 2, { value: limits[0].value, word: 'Limit' });
+  return { title: flat.within ? `${title} in ${goWords(flat.within)}` : title, unit, limits, whole: COUNTED.includes(c.kind) };
 };
 /** The server reports seconds; hours read better for daily jobs. */
 const heartbeatScale = config => (goSeconds(config?.period) >= 10800 ? ['h', 3600] : ['min', 60]);
@@ -789,9 +938,9 @@ const withUnit = (v, unit) => `${num(v)}${unit === '%' ? '%' : unit ? ` ${unit}`
 const median = list => [...list].sort((a, b) => a - b)[list.length >> 1];
 
 /** Round axis values covering low (0 or less) to high. */
-function niceTicks(low, high) {
+function niceTicks(low, high, whole) {
   const raw = (high - low) / 4, power = 10 ** Math.floor(Math.log10(raw));
-  const step = [1, 2, 2.5, 5, 10].map(m => m * power).find(x => x >= raw * 0.999);
+  const step = [1, 2, 2.5, 5, 10].map(m => m * power).find(x => x >= raw * 0.999 && (!whole || Number.isInteger(x))) ?? 1;
   const first = Math.floor(low / step), last = Math.ceil(high / step - 1e-9);
   return Array.from({ length: last - first + 1 }, (_, i) => +((first + i) * step).toPrecision(6));
 }
@@ -840,9 +989,9 @@ function drawChart() {
   const hasLine = points.length > 0;
   const gaps = samples.slice(1).map((p, i) => p.time - samples[i].time);
   const beat = gaps.length ? median(gaps) : 60, gap = Math.max(beat * 3, 120);
-  let low = 0, high = m.limit ?? 0;
+  let low = 0, high = Math.max(0, ...m.limits.map(l => l.value));
   for (const p of points) { low = Math.min(low, p.metric); high = Math.max(high, p.metric); }
-  const ticks = m.unit === '%' ? [0, 25, 50, 75, 100] : niceTicks(low, high === low ? low + 1 : high + (high - low) * 0.04);
+  const ticks = m.unit === '%' ? [0, 25, 50, 75, 100] : niceTicks(low, high === low ? low + 1 : high + (high - low) * 0.04, m.whole);
   const left = hasLine ? 12 + 7.5 * Math.max(...ticks.map(t => num(t).length)) : 0;
   const right = width - 6, top = 12, bottom = hasLine ? 190 : top, strip = hasLine ? bottom + 16 : 8, height = strip + 42;
   const x = t => left + (Math.max(from, Math.min(to, t)) - from) / (to - from) * (right - left);
@@ -870,7 +1019,7 @@ function drawChart() {
   });
   flush();
   if (hasLine) {
-    if (m.limit != null) svg.append(s('line', { class: 'limit', x1: left, x2: right, y1: y(m.limit), y2: y(m.limit) }));
+    for (const { value } of m.limits) svg.append(s('line', { class: 'limit', x1: left, x2: right, y1: y(value), y2: y(value) }));
     let d = '', before = null;
     const drawnPoints = thin(points, Math.round(right - left), from, to), lineGap = Math.max(gap, 3 * (to - from) / (right - left));
     for (const p of drawnPoints) {
@@ -879,7 +1028,8 @@ function drawChart() {
     }
     const end = points.at(-1);
     svg.append(s('path', { class: 'series', d }), s('circle', { class: 'dot', cx: x(end.time), cy: y(end.metric), r: 4 }));
-    if (m.limit != null) svg.append(s('text', { class: 'limit-label', x: left + 6, y: y(m.limit) + (y(m.limit) < top + 16 ? 15 : -6) }, `${m.limitWord} ${withUnit(m.limit, m.unit)}`));
+    // Labels at opposite ends, so two close limits stay readable.
+    m.limits.forEach(({ value, word }, i) => svg.append(s('text', { class: 'limit-label', x: i ? right - 6 : left + 6, 'text-anchor': i ? 'end' : 'start', y: y(value) + (y(value) < top + 16 ? 15 : -6) }, `${word} ${withUnit(value, m.unit)}`)));
   }
   const cross = s('line', { class: 'cross', y1: top, y2: strip + 18, visibility: 'hidden' });
   const spot = s('circle', { class: 'dot', r: 4, visibility: 'hidden' });
@@ -958,7 +1108,16 @@ function sampleTable(samples, c) {
 
 /* ---------- Activity ---------- */
 
-const actor = who => ({ agent: 'automatic', web: 'from this dashboard', cli: 'from the command line' }[who] ?? `by ${who}`);
+const ACTORS = { agent: 'automatic', web: 'from this dashboard', cli: 'from the command line' };
+const ACTOR_PREFIX = { 'web:': 'from this dashboard', 'telegram:': 'on Telegram' };
+const actor = who => {
+  const via = Object.keys(ACTOR_PREFIX).find(p => who.startsWith(p));
+  return via ? `by ${who.slice(via.length)} ${ACTOR_PREFIX[via]}` : ACTORS[who] ?? `by ${who}`;
+};
+/** Alerts can be about a server, a day or several checks, so only checks that exist are links. */
+const alertSubject = ({ check, status }) => !check ? null
+  : findCheck(check) ? checkLink(check)
+    : status === 'server_silent' ? h('a', { href: '#/servers', class: 'name' }, check) : h('strong', null, check);
 function auditList(rows, named) {
   return h('ul', { class: 'log' }, rows.map(a => h('li', { key: a.id },
     h('div', { class: 'line' }, badge(RESULTS[a.result] ?? [a.result, 'wait']), named && checkLink(a.check), h('span', { class: 'muted when' }, time(a.time))),
@@ -988,9 +1147,9 @@ function viewActivity() {
     pageStatus(rows),
     rows && !rows.length && h('p', { key: 'empty' }, tab === 'alerts' ? 'No alerts yet. One shows here when a check fails.' : 'No fixes yet. They show here when a check fails and the agent acts.'),
     rows?.length > 0 && (tab === 'fixes' ? auditList(rows, true) : h('ul', { class: 'log' }, rows.map(({ id, time: t, event: e }) => h('li', { key: id },
-      h('div', { class: 'line' }, badge(ALERTS[e.status] ?? [e.status, 'wait']), checkLink(e.check), h('span', { class: 'muted when' }, time(t))),
-      h('p', null, e.message),
-      e.detail && !e.message.includes(e.detail) && h('p', { class: 'muted' }, e.detail))))),
+      h('div', { class: 'line' }, badge(ALERTS[e.status] ?? [e.status, 'wait']), alertSubject(e), h('span', { class: 'muted when' }, time(t))),
+      h('p', { class: 'message' }, e.message),
+      e.detail && !e.message.includes(e.detail) && h('p', { class: 'muted message' }, e.detail))))),
     rows?.length > 0 && (end ? h('p', { class: 'muted', key: 'end' }, 'That is everything.') : button(busy('more') ? 'Loading…' : 'Load more', more, { key: 'more', id: 'more' })),
     result('more'),
   ];
@@ -1055,7 +1214,7 @@ function viewMaintenance() {
           return h('li', { key: m.id, class: 'window' },
             h('div', null, h('p', null, h('strong', null, m.reason)), h('p', null, checkNames(m.checks)),
               h('p', { class: 'muted' }, started ? ['Ends ', time(m.ends_at, 'in')] : ['Starts ', time(m.starts_at, 'in'), ', ends ', time(m.ends_at, 'in')], `, added ${actor(m.created_by)}`)),
-            button(busy(key) ? 'Ending…' : started ? 'End now' : 'Cancel', () => act(key, 'Ending…', () => api('DELETE', `/maintenance/${m.id}`), 'Ended.').then(ok => {
+            isAdmin() && button(busy(key) ? 'Ending…' : started ? 'End now' : 'Cancel', () => act(key, 'Ending…', () => api('DELETE', `/maintenance/${m.id}`), 'Ended.').then(ok => {
               if (!ok) return;
               state.acts.ended = { status: 'ok', text: `Ended “${m.reason}”. Fixes and alerts are on again unless another window covers them.` };
               if (state.page.data) state.page.data.temporary = state.page.data.temporary.filter(x => x.id !== m.id);
@@ -1067,7 +1226,7 @@ function viewMaintenance() {
             result(key));
         })) : h('p', null, 'Nothing is paused by hand.'),
         result('ended')),
-      section('Pause checks', 'pause', pauseForm('pause')),
+      section('Pause checks', 'pause', isAdmin() ? pauseForm('pause') : viewOnly('Only an admin can pause checks or end a pause.')),
       section('Scheduled windows', 'scheduled',
         data.scheduled.length ? h('ul', { class: 'log' }, data.scheduled.map(w => h('li', { key: w.name }, h('p', null, h('strong', null, w.name)),
           h('p', null, `${w.days?.length ? w.days.map(d => DAYS[d.toLowerCase()] ?? d).join(', ') : 'Every day'}, ${w.start} to ${w.end}${w.end <= w.start ? ' the next day' : ''}`),
@@ -1077,7 +1236,237 @@ function viewMaintenance() {
   ];
 }
 
+/* ---------- Servers ---------- */
+
+/** Everything in a report comes from another machine, so nothing in it is a link or an action here. */
+function serverItem(v) {
+  const key = `server-${v.name}`;
+  const problems = v.checks.filter(c => ATTENTION.includes(c.phase)).sort((a, b) => ATTENTION.indexOf(a.phase) - ATTENTION.indexOf(b.phase));
+  const counts = Object.entries(PHASES).map(([k, [label, tone]]) => [v.checks.filter(c => c.phase === k).length, label, tone]).filter(([n]) => n);
+  const remove = () => confirmed(key, 'Removing…', () => api('DELETE', `/servers/${enc(v.name)}`), 'Removed.').then(ok => {
+    if (!ok) return;
+    delete state.acts[key];
+    state.acts.servers = { status: 'ok', text: `Removed “${v.name}”. To stop it from trying to report, take "hub" out of its config file.` };
+    if (state.page.added?.name === v.name) delete state.page.added;
+    if (state.page.data) state.page.data = state.page.data.filter(x => x.name !== v.name);
+    render();
+    $('#main').focus({ preventScroll: true });
+    loadPage();
+  });
+  return h('li', { key, class: 'server' },
+    h('div', { class: 'line' }, h('h3', null, v.name), badge(v.online ? ['Online', 'ok'] : v.last_seen ? ['Silent', 'bad'] : ['No report yet', 'wait']),
+      h('span', { class: 'muted' }, [v.host && v.host !== v.name && v.host, v.version && `version ${v.version}`].filter(Boolean).join(', ')),
+      v.last_seen > 0 && h('span', { class: 'muted when' }, 'Last report ', time(v.last_seen))),
+    !v.last_seen && h('p', { class: 'muted' }, 'It shows up here after its config file has the hub address and token, and the agent there is restarted.'),
+    v.last_seen > 0 && !v.online && h('p', null, 'It stopped reporting. The server, its network or its agent may be down. What you see below is its last report.'),
+    counts.length > 0 && h('ul', { class: 'counts', 'aria-label': `Checks on ${v.name} by state` }, counts.map(([n, label, tone]) => h('li', { key: label }, badge([`${n} ${label.toLowerCase()}`, tone])))),
+    problems.length > 0 && h('ul', { class: 'attention', 'aria-label': `Problems on ${v.name}` }, problems.map((c, i) => h('li', { key: `${i}-${c.name}` },
+      h('div', { class: 'line' }, h('strong', null, c.name), phaseBadge(c), h('span', { class: 'muted when' }, 'For ', time(c.since, 'for'))),
+      h('p', null, c.detail)))),
+    v.pending_approvals.length > 0 && h('div', { class: 'asks', key: 'asks' },
+      h('p', null, h('strong', null, `${v.pending_approvals.length === 1 ? 'One fix waits' : `${v.pending_approvals.length} fixes wait`} for approval. `), 'Decide on that server: in its own dashboard, or in its terminal, where ', h('code', null, 'sudo autoops-sentinel approvals'), ' lists them.'),
+      h('ul', { class: 'log' }, v.pending_approvals.map((a, i) => h('li', { key: `${i}-${a.id}` },
+        h('p', null, h('strong', null, a.check), a.detail && `: ${a.detail}`),
+        commands(a.actions),
+        h('p', { class: 'muted' }, 'Asked ', time(a.requested_at), a.expires_at > now() ? [', expires ', time(a.expires_at, 'in')] : ', expired', '.'))))),
+    v.checks.length > 0 && h('details', { key: 'all', class: 'plain' }, h('summary', null, v.checks.length === 1 ? 'Show its check' : `Show all ${v.checks.length} checks`),
+      h('ul', { class: 'checks' }, v.checks.map((c, i) => h('li', { key: `${i}-${c.name}` },
+        h('div', { class: 'who' }, h('strong', null, c.name), h('span', { class: 'muted' }, kindName(c.kind))),
+        h('div', null, phaseBadge(c)),
+        h('div', { class: 'detail' }, c.detail || 'No result yet'),
+        h('div', { class: 'up muted', title: 'When this check last ran' }, time(c.last_run)))))),
+    isAdmin() && confirmable(`Remove ${v.name}…`, {
+      key, yes: 'Yes, remove it', working: 'Removing…', run: remove,
+      question: [h('strong', null, `Remove ${v.name} from this dashboard? `), 'Its token stops working at once. The agent on it keeps running, but nobody is told here when it goes silent.'],
+    }),
+    result(key));
+}
+
+/** The address the other server needs is only known when this page is not open through a tunnel. */
+function hubSettings(token) {
+  const local = /^(localhost|127\.|\[::1\]|.*\.localhost$)/.test(location.hostname);
+  const url = local ? 'https://hub.example.com' : location.origin;
+  return { local, url, text: `"hub": { "url": ${JSON.stringify(url)}, "token": ${JSON.stringify(token)} }` };
+}
+async function copyText(el) {
+  // Selected first: without HTTPS the clipboard is closed to pages, and the person can still press the keys.
+  getSelection().selectAllChildren(el);
+  try {
+    await navigator.clipboard.writeText(el.textContent);
+  } catch {
+    if (!document.execCommand('copy')) throw new ApiError(0, 'the browser did not allow it. The text is selected, so press Ctrl+C or Cmd+C.');
+  }
+}
+function newToken({ name, token }) {
+  const { local, url, text } = hubSettings(token);
+  return h('div', { class: 'token', key: `added-${name}`, id: 'added', tabindex: '-1', role: 'group', 'aria-label': `Settings for ${name}` },
+    h('h3', null, `Now connect ${name}`),
+    h('p', null, h('strong', null, 'The token is shown only once. '), 'Copy it before you leave this page. If you lose it, remove the server and add it again.'),
+    h('ol', { class: 'steps' },
+      h('li', null, `On ${name}, open the config file: `, h('code', null, 'sudo nano /etc/autoops-sentinel/config.json')),
+      h('li', null, 'Add this next to the other settings, with a comma between them:', h('pre', { id: 'hub-settings', tabindex: '0', 'aria-label': 'Settings to copy' }, text),
+        local ? h('p', null, 'Replace ', h('code', null, url), ` with the address ${name} uses to reach this dashboard.`) : h('p', { class: 'muted' }, `Check that ${name} can reach this address.`)),
+      h('li', null, 'Restart the agent there: ', h('code', null, 'sudo systemctl restart autoops-sentinel'))),
+    h('div', { class: 'row' },
+      button('Copy settings', () => act('copy', 'Copying…', () => copyText($('#hub-settings')), 'Copied.'), { key: 'copy', cls: 'primary', id: 'copy' }),
+      button('Done, hide the token', () => { delete state.page.added; delete state.acts.copy; render(); $('#main').focus({ preventScroll: true }); }, { id: 'hide-token' })),
+    result('copy'));
+}
+
+function addServerForm() {
+  const page = state.page;
+  const submit = e => {
+    e.preventDefault();
+    const form = e.target, field = form.elements.name, name = field.value.trim();
+    if (!name) { field.focus(); return; }
+    delete state.acts.servers;
+    act('add-server', 'Adding…', () => api('POST', '/servers', { name }), added => { page.added = added; return `Added ${added.name}. Its token is shown on this page.`; }).then(ok => {
+      if (!ok) { field.focus(); return; }
+      delete state.acts['add-server'];
+      delete state.acts.copy;
+      form.reset();
+      render();
+      $('#added')?.focus();
+      if (state.page === page) loadPage();
+    });
+  };
+  return [
+    h('form', { class: 'pause-form', key: 'add-server', onsubmit: submit, novalidate: true },
+      h('label', { for: 'server-name' }, 'Name'),
+      h('input', { id: 'server-name', name: 'name', maxlength: '100', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', required: true, 'aria-describedby': 'server-hint' }),
+      h('p', { id: 'server-hint', class: 'muted' }, 'Any name you like, for example web-1. You get a token to put on that server.'),
+      h('button', { class: 'primary', 'aria-disabled': busy('add-server') ? 'true' : null }, busy('add-server') ? 'Adding…' : 'Add server')),
+    result('add-server'),
+  ];
+}
+
+function viewServers() {
+  const { data, missing, added } = state.page;
+  if (missing || !state.overview.hub) {
+    return [h('h1', null, 'Servers'), h('p', null, 'This dashboard shows only its own server. To show others here too, set ', h('code', null, 'web.hub'), ' to ', h('code', null, 'true'), ' in the config file and restart the agent.')];
+  }
+  const silent = data?.filter(v => v.last_seen && !v.online).length;
+  const troubled = data?.filter(v => v.online && v.checks.some(c => ATTENTION.includes(c.phase))).length;
+  const words = [silent && `${plural(silent, 'server')} went silent`, troubled && `${plural(troubled, 'server')} with problems`].filter(Boolean).join(', ');
+  return [
+    h('h1', null, 'Servers'),
+    data?.length > 0 && h('p', { key: 'sum' }, words ? `${words}, out of ${data.length}.` : data.every(v => v.online) ? 'All servers report, and none has a problem.' : 'No problems reported.'),
+    h('p', { class: 'muted' }, 'Other servers that report to this one. You can look at them here; change them on their own dashboard.'),
+    pageStatus(data),
+    result('servers'),
+    data && [
+      added && newToken(added),
+      data.length ? h('ul', { class: 'servers', key: 'list' }, data.map(serverItem)) : h('p', { key: 'none' }, 'No other servers yet.'),
+      section('Add a server', 'add', isAdmin() ? addServerForm() : viewOnly('Only an admin can add or remove servers.')),
+    ],
+  ];
+}
+
+/* ---------- Accounts ---------- */
+
+const ROLES = { admin: 'Admin, can do everything', viewer: 'Viewer, can only look' };
+
+/** For your own account (`mine`), or for an admin setting someone else's. */
+function passwordForm(name, mine) {
+  const key = `password-${mine ? 'mine' : name}`, id = `new-${key}`;
+  const submit = e => {
+    e.preventDefault();
+    const form = e.target, { password, again } = form.elements;
+    const fail = (text, el) => { state.acts[key] = { status: 'err', text }; render(); announce(text); el.focus(); };
+    if (busy(key)) return;
+    if (!password.value) return fail('enter a new password.', password);
+    if (password.value !== again.value) return fail('the two passwords are not the same.', again);
+    act(key, 'Changing the password…', () => api('POST', `/users/${enc(name)}/password`, { password: password.value }),
+      mine ? 'Changed. You were signed out everywhere else.' : `Changed. ${name} has to sign in again with the new password.`).then(ok => { if (ok) form.reset(); });
+  };
+  return h('form', { class: 'pause-form', key: `form-${key}`, onsubmit: submit, novalidate: true },
+    // Tells password managers whose password this is.
+    h('input', { type: 'text', autocomplete: 'username', value: name, readonly: true, hidden: true }),
+    h('label', { for: id }, 'New password'),
+    h('input', { id, name: 'password', type: 'password', autocomplete: 'new-password', required: true }),
+    h('label', { for: `${id}-again` }, 'New password again'),
+    h('input', { id: `${id}-again`, name: 'again', type: 'password', autocomplete: 'new-password', required: true }),
+    h('button', { class: 'primary', 'aria-disabled': busy(key) ? 'true' : null }, busy(key) ? 'Changing…' : 'Change password'),
+    result(key));
+}
+
+function userItem(u) {
+  const key = `user-${u.name}`, mine = u.name === state.me.name;
+  const remove = () => confirmed(key, 'Removing…', () => api('DELETE', `/users/${enc(u.name)}`), 'Removed.').then(ok => {
+    if (!ok) return;
+    delete state.acts[key];
+    if (mine) { signedOut('Your account was removed, so you are signed out.'); return; }
+    state.acts.users = { status: 'ok', text: `Removed ${u.name}.` };
+    if (state.page.users) state.page.users = state.page.users.filter(x => x.name !== u.name);
+    render();
+    $('#h-accounts')?.focus();
+  });
+  return h('li', { key },
+    h('div', { class: 'line' }, h('strong', null, u.name), mine && h('span', { class: 'muted' }, 'You'), h('span', null, ROLES[u.role] ?? u.role), h('span', { class: 'muted when' }, 'Added ', time(u.created_at))),
+    !mine && h('details', { class: 'plain', key: 'password' }, h('summary', null, 'Change password'), passwordForm(u.name)),
+    confirmable(mine ? 'Remove your account…' : `Remove ${u.name}…`, {
+      key, yes: 'Yes, remove it', working: 'Removing…', run: remove,
+      question: [h('strong', null, mine ? 'Remove your own account? ' : `Remove the account ${u.name}? `), mine ? 'You are signed out at once, and need the access token or another account to come back.' : 'They are signed out at once and cannot sign in again.'],
+    }),
+    result(key));
+}
+
+function viewAccounts() {
+  const { users } = state.page, page = state.page;
+  const submit = e => {
+    e.preventDefault();
+    const form = e.target, { name, password, role } = form.elements;
+    const empty = [name, password].find(f => !f.value.trim());
+    if (empty) { empty.focus(); return; }
+    delete state.acts.users;
+    act('add-user', 'Adding…', () => api('POST', '/users', { name: name.value.trim(), password: password.value, role: role.value }), u => `Added ${u.name}. Give them the password in a safe way; they can change it under Settings.`).then(ok => {
+      if (!ok) { name.focus(); return; }
+      form.reset();
+      if (state.page === page) loadPage();
+    });
+  };
+  return [
+    h('p', { class: 'muted' }, 'Accounts let several people sign in without sharing the access token. The log shows who did what.'),
+    !users ? h('p', { class: 'muted', key: 'wait' }, state.page.error ? 'The accounts could not be loaded.' : 'Loading…')
+      : users.length ? h('ul', { class: 'log', key: 'list' }, users.map(userItem)) : h('p', { key: 'none' }, 'No accounts yet. Only the access token can sign in.'),
+    result('users'),
+    h('details', { class: 'plain', key: 'add' }, h('summary', null, 'Add an account'),
+      h('form', { class: 'pause-form', onsubmit: submit, novalidate: true },
+        h('label', { for: 'user-name' }, 'Name'),
+        h('input', { id: 'user-name', name: 'name', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', required: true }),
+        h('label', { for: 'user-password' }, 'Password'),
+        h('input', { id: 'user-password', name: 'password', type: 'password', autocomplete: 'new-password', required: true }),
+        h('fieldset', null, h('legend', null, 'Role'), h('div', { class: 'choices' }, ['viewer', 'admin'].map(role =>
+          h('label', { class: 'choice' }, h('input', { type: 'radio', name: 'role', value: role, checked: role === 'viewer' }), h('span', null, ROLES[role]))))),
+        h('button', { class: 'primary', 'aria-disabled': busy('add-user') ? 'true' : null }, busy('add-user') ? 'Adding…' : 'Add account'),
+        result('add-user'))),
+  ];
+}
+
 /* ---------- Settings ---------- */
+
+function alertRows(config) {
+  const quiet = config.quiet_hours, group = goSeconds(config.group_alerts);
+  const allowed = { info: 'Every alert is still sent at once.', warning: 'Alerts of medium or high importance are still sent at once.', critical: 'Alerts of high importance are still sent at once.' };
+  return [
+    ['Same alert at most every', goWords(config.alert_cooldown)],
+    ['Quiet hours', quiet ? `${quiet.start} to ${quiet.end}${quiet.end <= quiet.start ? ' the next day' : ''}, server time. ${allowed[quiet.allow] ?? ''} The rest wait until the end.` : 'Off. Alerts are sent at any time.'],
+    ['Grouping', group ? `Alerts within ${goWords(config.group_alerts)} of each other go out as one message` : 'Off. Each alert is its own message.'],
+    ['Daily summary', config.summary ? `Every day at ${config.summary.time}, server time` : 'Off'],
+  ];
+}
+
+function connectionRows(config) {
+  const { watchdog, hub, web = {} } = config, page = web.status_page;
+  const open = (href, label) => h('a', { href, target: '_blank', rel: 'noopener' }, label);
+  return [
+    ['Watchdog', watchdog ? `On. Calls an outside service every ${goWords(watchdog.interval)}, so it can warn you if this whole server goes down.` : 'Off. Nobody is told if this whole server goes down.'],
+    ['Reports to', hub ? `${hub.url}, every ${goWords(hub.interval)}` : 'No other dashboard'],
+    ['Shows other servers', web.hub ? ['Yes. ', h('a', { href: '#/servers' }, 'See the servers')] : 'No'],
+    ['Public status page', page?.enabled ? ['On, anyone who can reach this address can read it. ', page.checks?.length ? `Shows ${page.checks.join(', ')}. ` : 'No checks are chosen for it. ', open('/status', 'Open it')] : 'Off'],
+    ['Prometheus metrics', web.metrics ? ['On, for signed-in clients. ', open('/metrics', 'Open them')] : 'Off'],
+  ];
+}
 
 function viewSettings() {
   const { settings, overview: o } = state;
@@ -1090,7 +1479,8 @@ function viewSettings() {
     section('Alert channels', 'channels',
       channels.length ? [
         h('p', null, `Alerts go to: ${channels.join(', ')}.`),
-        button(busy('test') ? 'Sending…' : 'Send test alert', () => {
+        viewOnly('Only an admin can send a test alert.'),
+        isAdmin() && button(busy('test') ? 'Sending…' : 'Send test alert', () => {
           const page = state.page;
           page.test = null;
           act('test', `Sending a test to ${plural(channels.length, 'channel')}…`, () => api('POST', '/alerts/test', undefined, 90000), list => {
@@ -1104,15 +1494,20 @@ function viewSettings() {
       ] : h('p', null, 'No channels are set up, so nobody is told when something breaks. Add one under ', h('code', null, 'channels'), ' in the config file.')),
     section('Agent', 'agent', facts([
       ['Server', o.host], ['Version', o.version], ['Mode', o.dry_run ? 'Dry run: fixes are not really run' : 'Live: fixes are run'],
-      ['Checks run every', goWords(config.interval)], ['Commands stop after', goWords(config.command_timeout)], ['Same alert at most every', goWords(config.alert_cooldown)],
+      ['Checks run every', goWords(config.interval)], ['Commands stop after', goWords(config.command_timeout)],
       ['Approval requests last', goWords(config.approval_ttl)], ['History is kept for', plural(config.history_days, 'day')],
       ['AI diagnosis', config.ai?.enabled ? `On, using ${config.ai.model}${config.ai.auto ? ', also asked when every fix has failed' : ''}` : 'Off'],
       ['Dashboard address', config.web?.listen],
     ].filter(([, v]) => v))),
+    section('When alerts are sent', 'timing', facts(alertRows(config))),
+    section('Connections', 'connections', facts(connectionRows(config))),
+    isAdmin() && section('Accounts', 'accounts', viewAccounts()),
+    state.me.name && section('Your password', 'password', passwordForm(state.me.name, true)),
     section('Config file', 'raw',
       h('p', null, 'The dashboard cannot change these, because the agent runs as root. Edit the config file on the server and restart the agent. Passwords and tokens are left out here.'),
       h('details', { class: 'plain' }, h('summary', null, 'Show the full config'), h('pre', { tabindex: '0', 'aria-label': 'Config' }, JSON.stringify(config, null, 2)))),
     section('Session', 'session',
+      h('p', null, state.me.name ? `You are signed in as ${state.me.name}, ${isAdmin() ? 'an admin' : 'a viewer'}.` : 'You are signed in with the access token, which can do everything.'),
       button(busy('logout') ? 'Signing out…' : 'Sign out', async () => {
         if (await act('logout', 'Signing out…', () => api('POST', '/logout'), 'Signed out.')) signedOut('You are signed out.');
       }, { key: 'logout', id: 'logout' }),
@@ -1121,7 +1516,7 @@ function viewSettings() {
 }
 
 const VIEWS = {
-  overview: viewOverview, check: viewCheck, activity: viewActivity, maintenance: viewMaintenance, settings: viewSettings,
+  overview: viewOverview, servers: viewServers, check: viewCheck, activity: viewActivity, maintenance: viewMaintenance, settings: viewSettings,
   missing: () => [h('h1', null, 'Page not found'), h('p', null, h('a', { href: '#/' }, 'Go to the overview'))],
 };
 
