@@ -1,95 +1,138 @@
 # AutoOps Sentinel
 
-A self-healing monitoring agent for Linux, written in Rust. One program checks your server, fixes problems within limits you set, confirms that the fix worked, and tells you when it can't. It includes a web dashboard.
+**A self-healing monitoring agent for Linux.** One program watches your server, fixes what breaks within limits you set, checks that the fix worked, and tells you when it couldn't. Written in Rust, with a web dashboard built in.
+
+- **Small:** about 15 MB of RAM with 16 checks running, measured on a 1 GB server.
+- **One file:** no database server, runtime or plugins to install.
+- **Careful:** limited retries, approval for risky fixes, and a log of everything it ran.
+
+```text
+a service stops  ->  Sentinel notices  ->  restarts it  ->  checks it again  ->  tells you
+```
+
+[Quick start](#quick-start) · [Choose what to watch](#choose-what-to-watch) · [Everyday commands](#everyday-commands) · [Dashboard](#dashboard) · [Alerts](#alerts)
 
 ## What it does
 
-- **Checks:** disk space, memory, load, systemd services, websites, TCP ports, TLS certificate expiry, processes, Docker or Podman containers, disk health (S.M.A.R.T.), missed cron jobs, CPU, swap, inodes, network traffic, temperature, NVIDIA GPUs, ping, DNS, databases, log errors, failed SSH sign-ins, changed files, and any script of your own.
-- **Fixes safely:** retry limits with growing waits, step-by-step escalation, human approval for risky steps, maintenance windows, a log of every fix, and "fix the database before the app" ordering.
-- **Alerts:** Telegram (with Approve and Reject buttons), Slack, Discord, email, ntfy, PagerDuty, webhook and a local log file. Quiet hours, grouping and a daily summary keep them bearable.
-- **Warns early:** when a disk will be full in a few days, or a value is far from its usual range.
-- **Several servers:** one dashboard can show the others and alert when one goes silent.
-- **Shares:** accounts that can act or only look, a public status page, and Prometheus metrics.
-- **Explains:** optional AI diagnosis of a failing check. It only suggests; it never runs anything.
+| | |
+|---|---|
+| **Checks** | Disk space and inodes, memory, swap, CPU, load, network traffic, temperature, NVIDIA GPUs, disk health (S.M.A.R.T.), systemd services, processes, Docker or Podman containers, websites, TCP ports, ping, DNS, databases, TLS certificate expiry, missed cron jobs, log errors, failed SSH sign-ins, changed files, and any script of your own |
+| **Fixes** | Retry limits with growing waits, step-by-step escalation, human approval, maintenance windows, and "fix the database before the app" ordering |
+| **Alerts** | Telegram (with Approve and Reject buttons), Slack, Discord, email, ntfy, PagerDuty, webhook and a log file, with quiet hours, grouping and a daily summary |
+| **Warns early** | A disk that will be full in a few days, or a value far from its usual range |
+| **Shows** | A dashboard of the whole server, a public status page, Prometheus metrics, and other servers in one place |
+| **Explains** | Optional AI diagnosis of a failing check. It only suggests; it never runs anything |
 
-## Build
+## Quick start
 
-Needs Rust 1.88 or newer and a C compiler.
+You need a Linux server with systemd.
+
+**1. Get the program.** Either download the ready-made Linux x86-64 build (it needs no libraries): open the latest successful run under **Actions**, download `autoops-sentinel-linux-x86_64` while signed in to GitHub, and unzip it. Or build it yourself, with Rust 1.88 or newer and a C compiler:
 
 ```sh
-cargo build --release
+cargo build --release   # the program is target/release/autoops-sentinel
 ```
 
-GitHub Actions also builds a Linux x86-64 program with no library dependencies. Download it from the latest run under **Actions**.
+**2. Install it** on the server, from the folder that holds the program:
 
-## Install
+```sh
+chmod +x autoops-sentinel
+sudo ./autoops-sentinel install
+```
 
-You need a Linux server with systemd. Once a release has been published:
+This copies it to `/usr/local/bin`, writes a starting config that watches the basics, and starts the service now and at every boot. Running it again upgrades the program and keeps your config and history.
+
+**3. Choose what to watch and where to be told:**
+
+```sh
+sudo autoops-sentinel discover           # what else could be watched on this server
+sudo autoops-sentinel discover add all   # watch all of it
+sudo autoops-sentinel channel telegram   # alerts on your phone, step by step
+sudo autoops-sentinel status             # how everything is doing
+```
+
+> Adding a service means Sentinel **restarts it when it stops**, up to 3 times. Before you stop one on purpose, run `sudo autoops-sentinel pause 1h <check>`.
+
+Once a release has been published, this one line will do steps 1 and 2:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hasi98/AutoOps-Sentinel/main/scripts/install.sh | sudo sh
 ```
 
-Or, with a program you built or downloaded yourself:
-
-```sh
-sudo ./autoops-sentinel install
-```
-
-Either way, it copies the program to `/usr/local/bin`, makes a starting config that watches the basics, and starts the service now and at every boot. Running it again never overwrites your config.
-
-`sudo autoops-sentinel update` gets the newest release, and goes back to the old version if the new one doesn't stay up. `sudo autoops-sentinel uninstall` removes the program and keeps your config and history. Downloads are compared with a published checksum. That catches damaged files, but it can't protect you if someone takes over the project's GitHub account.
-
 ## Choose what to watch
 
 ```sh
-sudo autoops-sentinel discover                    # lists what could be watched
-sudo autoops-sentinel discover add service:nginx  # adds one, or: discover add all
-sudo autoops-sentinel add website https://example.com
-sudo autoops-sentinel remove example.com
-sudo autoops-sentinel channel telegram            # sets up alerts, step by step
+sudo autoops-sentinel discover add service:nginx        # one thing that discover listed
+sudo autoops-sentinel add website https://example.com   # or name it yourself
+sudo autoops-sentinel add disk / 90                     # alert above 90% used
+sudo autoops-sentinel add heartbeat backup 24h          # a job that must report in daily
+sudo autoops-sentinel set nginx max_attempts 5          # change one setting
+sudo autoops-sentinel remove example.com                # stop watching
 ```
 
-These commands never save a broken config, and keep a backup of the one before. `add help` lists every kind of check. You can also edit `/etc/autoops-sentinel/config.json` yourself; [configs/full-example.json](configs/full-example.json) shows every setting.
+These commands never save a broken config, and keep a backup of the one before. You can also edit `/etc/autoops-sentinel/config.json` yourself; [configs/full-example.json](configs/full-example.json) shows every setting.
 
-To see what it would do without running any fix:
+## Everyday commands
 
-```sh
-sudo autoops-sentinel -config configs/example.json -once -dry-run
-```
-
-## Dashboard
-
-Turn it on in the config:
-
-```json
-"web": { "enabled": true, "listen": "127.0.0.1:8080" }
-```
-
-Get the sign-in token with `sudo autoops-sentinel token`. From your own computer, open a tunnel and then visit <http://localhost:8080>:
-
-```sh
-ssh -L 8080:127.0.0.1:8080 user@your-server
-```
-
-The **This server** page shows what runs on the server: processor, memory, disk and network use with graphs, services, scheduled jobs, programs, containers and open ports. Each one that can be watched says whether it is, with the command to add it. The page can't change anything and never shows full commands, because they can hold passwords. Details are collected only while the page is open. Any signed-in account can see it; turn it off with `"server_page": false` under `web`.
-
-The dashboard can approve commands that run as root. It uses plain HTTP, so don't put it directly on the internet: use the tunnel, or an HTTPS reverse proxy with `"secure_cookie": true`.
-
-## Commands
+Put `sudo autoops-sentinel` in front of each.
 
 | Command | What it does |
 |---|---|
 | `status` | Shows every check |
 | `history <check>`, `audit` | Past results; every fix that ran |
-| `approvals`, `approve <id>`, `deny <id>` | Handles fixes waiting for you |
-| `pause <duration> [check...]`, `resume` | Pauses fixes and alerts, for example `pause 1h` |
+| `pause <duration> [check...]`, `resume` | Pauses fixes and alerts, for example `pause 1h nginx` |
 | `run <check>`, `reset <check>` | Checks now; starts fixing again after it gave up |
+| `approvals`, `approve <id>`, `deny <id>` | Handles fixes waiting for you |
 | `test-alerts` | Sends a test to every alert channel |
 | `check-config` | Finds mistakes in the config |
 | `token` | Prints the dashboard sign-in token |
 | `discover`, `add`, `remove`, `set`, `channel` | Changes what is watched and where alerts go |
 | `user`, `server` | Manages dashboard accounts, and servers that report here |
+| `update [--check]`, `uninstall` | Gets the newest release; removes the service but keeps your config and history |
+
+For the full list, run `autoops-sentinel --help`. For the details of one command, add `help`, as in `autoops-sentinel add help`.
+
+To see what a config would do without running any fix:
+
+```sh
+autoops-sentinel -config configs/example.json -once -dry-run
+```
+
+`update` needs a published release. It goes back to the old version if the new one doesn't stay up. Downloads are compared with a published checksum, which catches damaged files but can't protect you if someone takes over the project's GitHub account.
+
+## Dashboard
+
+If it isn't on yet:
+
+```sh
+sudo autoops-sentinel set settings web.enabled true
+sudo autoops-sentinel token   # the sign-in token
+```
+
+It listens only on the server itself. From your own computer, open a tunnel and visit <http://localhost:8080>:
+
+```sh
+ssh -L 8080:127.0.0.1:8080 user@your-server
+```
+
+The **This server** page shows processor, memory, disk and network use with graphs, plus services, scheduled jobs, programs, containers and open ports. Everything that can be watched says whether it is, with the command to add it. The page can't change anything and never shows full commands, because they can hold passwords. Details are collected only while the page is open. Turn it off with `"server_page": false` under `web`.
+
+The dashboard can approve commands that run as root. It uses plain HTTP, so don't put it directly on the internet: use the tunnel, or an HTTPS reverse proxy with `"secure_cookie": true`.
+
+## Alerts
+
+`sudo autoops-sentinel channel <name>` sets up `telegram`, `ntfy`, `slack`, `discord`, `email` or `pagerduty`. It asks for what it needs, and tokens stay invisible while you paste them.
+
+**Telegram:** in a private chat with your bot, approval requests have Approve and Reject buttons, and the bot answers `/status`, `/approvals`, `/pause 1h`, `/resume` and `/run <check>`. In a group this works only for the Telegram user ids in `allowed_users`, because approving runs commands as root. Set `"buttons": false` to turn it off. Give each server its own bot.
+
+**ntfy:** anyone who knows the topic can read your alerts, so pick a long random one.
+
+| Setting | Meaning |
+|---|---|
+| `"quiet_hours": {"start": "22:00", "end": "07:00"}` | Only critical alerts are sent at night; the rest wait until morning. `allow` changes the limit |
+| `"group_alerts": "30s"` | Alerts within 30 seconds of each other become one message |
+| `"summary": {"time": "08:00"}` | One message a day about how things are |
+| `"watchdog": {"url": "https://hc-ping.com/..."}` | Calls an outside service such as healthchecks.io every minute. If this whole server dies, the calls stop and that service tells you |
 
 ## Settings for each check
 
@@ -103,7 +146,6 @@ The dashboard can approve commands that run as root. It uses plain HTTP, so don'
 | `escalation` | none | More levels of `steps`, `attempts` and `approval` |
 | `severity` | critical | `info`, `warning` or `critical` |
 | `alert_on_remediate` | false | Also alert when a fix works |
-
 | `depends_on` | none | Names of other checks. While one of them fails, this check waits: no fixes, no alerts |
 | `anomaly` | false | Also alert when the value is far from its usual range (needs a day of history) |
 
@@ -125,21 +167,6 @@ A fix that starts a background program must redirect that program's output, or t
 
 **AI diagnosis:** set `"ai": {"enabled": true}` and put `ANTHROPIC_API_KEY=...` in `/etc/autoops-sentinel/env`. It sends the check's details and recent logs to the Claude API. Obvious secrets are removed first, but logs can still hold private data.
 
-## Alerts
-
-Set these up under `channels`; [configs/full-example.json](configs/full-example.json) shows each one.
-
-**Telegram:** in a private chat with your bot, approval requests have Approve and Reject buttons, and the bot answers `/status`, `/approvals`, `/pause 1h`, `/resume` and `/run <check>`. In a group this works only for the Telegram user ids in `allowed_users`, because approving runs commands as root. Set `"buttons": false` to turn it off. Give each server its own bot.
-
-**ntfy:** anyone who knows the topic can read your alerts, so pick a long random one.
-
-| Setting | Meaning |
-|---|---|
-| `"quiet_hours": {"start": "22:00", "end": "07:00"}` | Only critical alerts are sent at night; the rest wait until morning. `allow` changes the limit |
-| `"group_alerts": "30s"` | Alerts within 30 seconds of each other become one message |
-| `"summary": {"time": "08:00"}` | One message a day about how things are |
-| `"watchdog": {"url": "https://hc-ping.com/..."}` | Calls an outside service such as healthchecks.io every minute. If this whole server dies, the calls stop and that service tells you |
-
 ## Accounts, status page and metrics
 
 Add accounts with `sudo autoops-sentinel user add <name>`, or `user add <name> viewer` for someone who may only look. The sign-in token keeps working.
@@ -159,6 +186,10 @@ The status page is at `/status`. It needs no sign-in and shows only the names yo
 On the server that will show the others (the hub), set `"hub": true` under `web`, then run `sudo autoops-sentinel server add <name>`. It prints the settings to put on the other server. The hub alerts when a server stops reporting. It can only look: it can't approve or run anything elsewhere.
 
 The other servers must be able to reach the hub's dashboard, so put it behind an HTTPS proxy or on a private network.
+
+## Project status
+
+The newest version is 0.4 and no release has been published yet. Installing, service restarts, Telegram alerts and the **This server** page have been used on real servers. The other alert services, AI diagnosis, database checks against real MySQL or PostgreSQL, the hardware checks (temperature, GPU, disk health), containers, several servers together and the ARM build have not been tried for real yet. Please open an issue if something doesn't work.
 
 ## Coming from the Go version
 
