@@ -496,7 +496,15 @@ mod tests {
             cmdline: "sleep 61.25".into(),
             min_count: 1,
         };
-        let out = process("p", &cfg, timeout).await;
+        // Linux can show a new process without its command line for a moment.
+        let mut out = process("p", &cfg, timeout).await;
+        for _ in 0..100 {
+            if out.healthy {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            out = process("p", &cfg, timeout).await;
+        }
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(out.healthy, "{}", out.detail);
